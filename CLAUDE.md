@@ -10,8 +10,8 @@ Viewer for Agilent ChemStation HPLC-DAD data (Rev. A.10.02, 1100 series, DAD G13
 **open a raw `.D` folder, choose wavelength, bandwidth and reference (on/off), see the extracted trace, click
 the chromatogram to see the spectrum at that time**. ChemStation only exports the signals chosen before the
 acquisition even though the DAD spectra are all in the folder; OpenChrom (tried before) failed Francesco on
-exactly this. So: the basic operations must work first time, the extracted trace is the default view (the
-recorded `.ch` channels are optional), and every action edits what is selected in the list.
+exactly this. So: the basic operations must work first time, a trace is extracted as soon as the folder is
+opened (the recorded `.ch` channels are loaded beside it), and every action edits what is selected in the list.
 
 ## Running / tests
 
@@ -39,7 +39,8 @@ the spectra) = `{ds, l, b, ref, rb}`, the parameters it was computed with. `self
 
 **Loading** (`process_file`): a `.D` folder loads `.uv` (`_load_uv`), the instrument registers
 (`_load_instrument`), and runs `_initial_extraction()` (first recorded signal's wavelength, 4 nm, reference off);
-its `.ch` files load only if File -> "Also load recorded channels" is on (or if there is no `.uv`). A single `.ch`
+its `.ch` files load too (File -> "Also load recorded channels", on at every start; always if there is no `.uv`;
+the Tk tests that want the extracted trace alone switch it off). A single `.ch`
 or a two-column CSV also loads. `_reset_view` makes the next redraw autoscale (new data); otherwise
 `_redraw()` keeps the user's zoom (it restores the axis limits if the axes are not on autoscale).
 

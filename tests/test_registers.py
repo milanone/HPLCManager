@@ -161,6 +161,7 @@ class TestApplication(unittest.TestCase):
 
     def setUp(self):
         self.app = hplc.HPLCManager(self.root)
+        self.app.var_include_ch.set(False)                # extracted trace only
         self.app.process_file(SAMPLE)
         self.app.refresh_view()
 

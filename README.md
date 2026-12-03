@@ -12,8 +12,8 @@ time, look at the pressure and gradient the instrument recorded, integrate peaks
 ## What it does
 
 **Open a ChemStation `.D` folder** (File menu, button, or drag-and-drop with `tkinterdnd2`, not tested). Its DAD spectra
-(`.uv`) are loaded and one extracted trace is shown; the signals recorded by the instrument (`.ch`) are
-loaded only if File -> "Also load recorded channels" is ticked.
+(`.uv`) are loaded and one extracted trace is shown, together with the signals recorded by the instrument
+(`.ch`); untick File -> "Also load recorded channels" to load the extracted trace only.
 
 **Detector signal panel.** Set wavelength, bandwidth and an optional reference band (checkbox off = no
 reference). Enter or *Update trace* recomputes the extracted trace selected in the list; *Add as new* creates another

@@ -38,6 +38,7 @@ class TestSpectraWindow(unittest.TestCase):
 
     def setUp(self):
         self.app = hplc.HPLCManager(self.root)
+        self.app.var_include_ch.set(False)                # extracted trace only
         self.app.process_file(SAMPLE)
         self.app.refresh_view()
         for t in (4.354, 8.8, 5.347):

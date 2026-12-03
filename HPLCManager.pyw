@@ -162,7 +162,7 @@ class HPLCManager:
         self._chosen_spectra = []      # spectra picked with click/Show: {'dataset','t','wl','y','color','visible','line'}
         self.current_dir = os.getcwd()
         self._reset_view = True       # next redraw: automatic axes (new data) instead of keeping the zoom
-        self.var_include_ch = tk.BooleanVar(value=False)   # also load the recorded channels (.ch)
+        self.var_include_ch = tk.BooleanVar(value=True)    # also load the recorded channels (.ch)
         self._sp_live = {}         # {dataset name: name of the 'live' extracted trace}
 
         self._build_menu()
@@ -896,8 +896,8 @@ class HPLCManager:
             self._load_uv(path, base)
             self._load_instrument(path, base)
             if base in self.spectra:
-                # with the DAD spectra, the recorded signals (.ch) are just a few wavelengths
-                # chosen at acquisition: they are loaded on request, by default we extract from scratch
+                # besides the trace extracted from the DAD spectra, the signals recorded at
+                # acquisition (.ch) are loaded, unless unticked in the File menu
                 if self.var_include_ch.get():
                     for c in channels:
                         self._load_ch(os.path.join(path, c), '%s %s' % (base, os.path.splitext(c)[0]), path, c)
@@ -1972,7 +1972,6 @@ class HPLCManager:
         self.instrument = data.get('instrument', {})
         self._instr_close()
         self._sp_live = dict(data.get('sp_live', {}))
-        self.var_include_ch.set(bool(data.get('include_ch', False)))
         self._sp_close_window()
         self._reset_view = True
         for w in self.f_tool_host.winfo_children():
