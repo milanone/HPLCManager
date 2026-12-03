@@ -137,6 +137,8 @@ class HPLCManager:
     # between 0 and 1 nm, ~0.45), not read from the header.
     UV_SCALE = 2000.0
     UV_OFFSET_NM = 0.45
+    # Version 131 files: no shift. The best value found by comparing with the .ch signals of one run
+    # changes from signal to signal (-0.55 to +0.6 nm) around zero, so there is no ground for one.
 
     def __init__(self, root):
         self.root = root
@@ -336,39 +338,61 @@ class HPLCManager:
         return f
 
     # ------------------------------------------------------------------ file reading
-    def read_ch(self, path):
-        """Read a ChemStation .ch signal, version 30 (big-endian).
+    @staticmethod
+    def _utf16_header(b, kind):
+        """Header strings of the newer files (.ch version 130, .uv version 131): Pascal strings
+        (length in characters + UTF-16LE) at fixed offsets. `kind` is 'ch' or 'uv': the scale
+        factor (big-endian double, stored value * factor = mAU) sits at a different offset."""
+        def text(o):
+            return b[o + 1:o + 1 + 2 * b[o]].decode('utf-16-le', 'replace')
 
-        Returns (time_min, signal_mAU, info). The data start at 0x400, in segments
-        '0x10 n' followed by n entries: int16 = delta from the previous value, or
-        0x8000 + int32 = absolute value (which resets the accumulation).
+        info = {'Version': b[1:1 + b[0]].decode('latin-1'), 'Type': text(0x15B), 'Sample': text(0x35A),
+                'Date': text(0x957), 'Module': text(0x9BC), 'Method': text(0xA0E)}
+        if text(0xFD7):
+            info['Location'] = text(0xFD7)
+        o = 0x127C if kind == 'ch' else 0xC0D
+        scale = struct.unpack('>d', b[o:o + 8])[0]
+        if not 0 < scale < 1:
+            raise ValueError("Scale factor not found in the file header")
+        if kind == 'ch' and 'Sig=' in text(0x1075):
+            info['Signal'] = text(0x1075)
+        return info, scale
+
+    def read_ch(self, path):
+        """Read a ChemStation .ch signal, version 30 or 130 (big-endian).
+
+        Returns (time_min, signal_mAU, info). The data start at 0x400 (version 30) or 0x1800
+        (version 130), in segments '0x10 n' followed by n entries: int16 = delta from the
+        previous value, or 0x8000 + int32 = absolute value (which resets the accumulation).
         """
         with open(path, 'rb') as f:
             b = f.read()
-        if b[0:3] != b'\x0230':
-            raise ValueError(".ch file not supported (version other than 30): "
+        if b[0:4] == b'\x03130':
+            info, scale = self._utf16_header(b, 'ch')
+            start = 0x1800
+        elif b[0:3] == b'\x0230':
+            def pascal(o):
+                return b[o + 1:o + 1 + b[o]].decode('latin-1')
+
+            # Pascal strings at fixed offsets (version, file type, sample name, date, module, method)
+            info = {'Version': pascal(0), 'Type': pascal(4), 'Sample': pascal(0x18),
+                    'Date': pascal(0xB2), 'Module': pascal(0xD0), 'Method': pascal(0xE4)}
+            # signal description ("DAD A, Sig=280,4 Ref=360,100"): Pascal string before 0x400
+            i = b.find(b'Sig=', 0, 0x400)
+            if i > 0:
+                s = i
+                while s > 1 and b[s - 1] >= 32:
+                    s -= 1
+                info['Signal'] = b[s:s + b[s - 1]].decode('latin-1')
+            scale, start = 1.0 / self.CH_SCALE, 0x400
+        else:
+            raise ValueError(".ch file not supported (version other than 30 or 130): "
                              + os.path.basename(path))
-
-        def pascal(o):
-            return b[o + 1:o + 1 + b[o]].decode('latin-1')
-
-        # Pascal strings at fixed offsets (version, file type, sample name, date, module, method)
-        info = {'Version': pascal(0), 'Type': pascal(4), 'Sample': pascal(0x18)}
-        info['Date'] = pascal(0xB2)
-        info['Module'] = pascal(0xD0)
-        info['Method'] = pascal(0xE4)
-        # signal description ("DAD A, Sig=280,4 Ref=360,100"): Pascal string before 0x400
-        i = b.find(b'Sig=', 0, 0x400)
-        if i > 0:
-            s = i
-            while s > 1 and b[s - 1] >= 32:
-                s -= 1
-            info['Signal'] = b[s:s + b[s - 1]].decode('latin-1')
 
         t0, t1 = struct.unpack('>ii', b[0x11A:0x122])
         data = []
         v = 0
-        pos = 0x400
+        pos = start
         while pos + 2 <= len(b) and b[pos] == 0x10:
             n = b[pos + 1]
             pos += 2
@@ -382,7 +406,7 @@ class HPLCManager:
                     v += struct.unpack('>h', b[pos:pos + 2])[0]
                     pos += 2
                 data.append(v)
-        y = np.array(data, dtype=float) / self.CH_SCALE
+        y = np.array(data, dtype=float) * scale
         dt = (t1 - t0) / (len(y) - 1) if len(y) > 1 else 0.0
         t = (t0 + np.arange(len(y)) * dt) / 60000.0
         return t, y, info
@@ -403,10 +427,10 @@ class HPLCManager:
         return peaks
 
     def read_uv(self, path):
-        """Read a ChemStation DAD spectra file (.uv), version 31.
+        """Read a ChemStation DAD spectra file (.uv), version 31 or 131.
 
         Returns (time_min, wavelengths_nm, S, info) with S of shape (n_times, n_wavelengths) in mAU.
-        After the header (records starting at 0x200) each spectrum is a little-endian record:
+        After the header (records starting at 0x200 in version 31, 0x1000 in 131) each spectrum is a little-endian record:
         uint16 type (0x43), uint16 record length, uint32 time (ms); then uint16 start
         wavelength, end wavelength and step (in 1/20 nm), 8 undecoded bytes; then n values encoded as
         in the .ch files but little-endian: int16 = delta from the previous one, 0x8000 + int32 = absolute value.
@@ -414,17 +438,22 @@ class HPLCManager:
         """
         with open(path, 'rb') as f:
             b = f.read()
-        if b[0:3] != b'\x0231':
-            raise ValueError(".uv file not supported (version other than 31): "
-                             + os.path.basename(path))
-        def pascal(o):
-            return b[o + 1:o + 1 + b[o]].decode('latin-1')
+        if b[0:4] == b'\x03131':
+            info, scale = self._utf16_header(b, 'uv')
+            start = 0x1000
+        elif b[0:3] == b'\x0231':
+            def pascal(o):
+                return b[o + 1:o + 1 + b[o]].decode('latin-1')
 
-        # same Pascal strings at fixed offsets as the .ch files (sample name, date, module, method)
-        info = {'Version': pascal(0), 'Type': pascal(4), 'Sample': pascal(0x18),
-                'Date': pascal(0xB2), 'Module': pascal(0xD0), 'Method': pascal(0xE4)}
+            # same Pascal strings at fixed offsets as the .ch files (sample name, date, module, method)
+            info = {'Version': pascal(0), 'Type': pascal(4), 'Sample': pascal(0x18),
+                    'Date': pascal(0xB2), 'Module': pascal(0xD0), 'Method': pascal(0xE4)}
+            scale, start = 1.0 / self.UV_SCALE, 0x200
+        else:
+            raise ValueError(".uv file not supported (version other than 31 or 131): "
+                             + os.path.basename(path))
         times, rows = [], []
-        s, wl = 0x200, None
+        s, wl = start, None
         while s + 22 <= len(b):
             kind, length, ms = struct.unpack('<HHI', b[s:s + 8])
             if kind != 0x43 or length < 22 or s + length > len(b):
@@ -455,11 +484,11 @@ class HPLCManager:
             s += length
         if not rows:
             raise ValueError("No readable spectrum in " + os.path.basename(path))
-        S = np.array(rows, dtype=float) / self.UV_SCALE
+        S = np.array(rows, dtype=float) * scale
         info['Spectra'] = '%d spectra, %.0f-%.0f nm, step %.1f nm' % (len(rows), wl[0], wl[-1], wl[1] - wl[0])
         return np.array(times, dtype=float) / 60000.0, wl, S, info
 
-    def extract_wavelength(self, wl, S, center, bandwidth, ref=None, ref_bandwidth=None):
+    def extract_wavelength(self, wl, S, center, bandwidth, ref=None, ref_bandwidth=None, offset=None):
         """Chromatogram extracted at `center` (nm) with width `bandwidth`, minus the reference band.
 
         Like the ChemStation signal 'Sig=280,4 Ref=360,100': weighted mean of the band
@@ -468,7 +497,7 @@ class HPLCManager:
         reference. Returns the signal in mAU, one value per spectrum.
         """
         step = float(wl[1] - wl[0])
-        x = wl + self.UV_OFFSET_NM
+        x = wl + (self.UV_OFFSET_NM if offset is None else offset)
 
         def weights(c, bw):
             lo, hi = c - bw / 2.0, c + bw / 2.0
@@ -482,6 +511,11 @@ class HPLCManager:
         if ref is not None and ref_bandwidth:
             y = y - S @ weights(ref, ref_bandwidth)
         return y
+
+    @staticmethod
+    def _uv_offset(dataset):
+        """Wavelength axis shift for a spectra dataset (None = UV_OFFSET_NM, version 31 files)."""
+        return 0.0 if dataset.get('info', {}).get('Version') == '131' else None
 
     # Units and scale factors of the LCDIAG.REG signals: the stored value (uint32) is the
     # physical value multiplied by this factor (verified on pressure, flow, solvents, temperature).
@@ -502,6 +536,8 @@ class HPLCManager:
             b = f.read()
         if b[3:4] != b'\x00' or b'REGISTER FILE' not in b[:24]:
             raise ValueError(".REG file not recognized: " + os.path.basename(path))
+        if b'CHPUserObject' in b[:200]:
+            return self._read_diagnostics_objects(b, path)
         signals = {}
         for k, m in enumerate(re.finditer(rb'min\x00(bar|ml/min|%|\xb0C)\x00', b)):
             u, e, unit = m.start(), m.end(), m.group(1).decode('latin-1')
@@ -522,6 +558,74 @@ class HPLCManager:
             raise ValueError("No signal recognized in " + os.path.basename(path))
         return signals
 
+    def _read_diagnostics_objects(self, b, path):
+        """LCDIAG.REG of the newer ChemStation (serialized objects, UTF-16 strings).
+
+        Every array is: 7 bytes 0xFF, unit (uint16 length in characters + UTF-16LE), uint16 7,
+        2 bytes of class reference, uint32 number of points, 1 byte, n float64. The arrays come
+        in pairs: values (title among the strings before them), then times in minutes.
+        """
+        signals, pending = {}, None
+        for m in re.finditer(rb'\xff{7}', b):
+            o = m.end()
+            length = int.from_bytes(b[o:o + 2], 'little')
+            k = o + 2 + 2 * length
+            if length > 10 or b[k:k + 2] != b'\x07\x00':
+                continue
+            n = int.from_bytes(b[k + 4:k + 8], 'little')
+            if not 0 < n <= 10000000 or k + 9 + 8 * n > len(b):
+                continue
+            unit = b[o + 2:k].decode('utf-16-le', 'replace').replace('mL/min', 'ml/min')
+            values = np.frombuffer(b, '<f8', n, k + 9).copy()
+            if unit == 'min':
+                if pending and len(pending[2]) == n:
+                    title, y_unit, y = pending
+                    signals[title] = {'t': values, 'y': y, 'unit': y_unit}
+                pending = None
+                continue
+            names = [x.group().decode('utf-16-le').strip('"')
+                     for x in re.finditer(rb'(?:[ -~]\x00){5,}', b[max(0, o - 600):o])]
+            names = [x for x in names if re.match(r'[A-Z]{3}\d, ', x)]
+            title = names[-1] if names else '%s signal %d' % (unit, len(signals) + 1)
+            if title in signals:
+                title = '%s (%d)' % (title, len(signals) + 1)
+            pending = (title, unit, values)
+        if not signals:
+            raise ValueError("No signal recognized in " + os.path.basename(path))
+        return signals
+
+    def _read_acqres_objects(self, b):
+        """ACQRES.REG of the newer ChemStation: modules and column description (UTF-16 strings).
+        The column size is part of the description."""
+        text = [x.group().decode('utf-16-le')
+                for x in re.finditer(rb'(?:[ -~\xb0\xb5]\x00){2,}', b)]
+
+        def between(first, last):
+            if first not in text or last not in text[text.index(first):]:
+                return []
+            i = text.index(first)
+            return text[i + 1:text.index(last, i)]
+
+        serial = between('serialNumber', 'FWrevision')
+        firmware = between('FWrevision', 'buildNumber')
+        names = between('name', 'partNumber')
+        parts = between('partNumber', 'deviceType')
+        modules = []
+        if serial and len(serial) == len(firmware) == len(names) == len(parts):
+            modules = [{'serial': s, 'firmware': f, 'build': '', 'name': n, 'part': p}
+                       for s, f, n, p in zip(serial, firmware, names, parts)]
+        column = {}
+        key = 'ColDescription'.encode('utf-16-le')
+        i = b.find(key)
+        if i >= 0:
+            i += len(key)
+            n = int.from_bytes(b[i:i + 2], 'little') - 1       # the stored length is characters + 1
+            if 0 < n <= 200:
+                t = b[i + 2:i + 2 + 2 * n].decode('utf-16-le', 'replace').strip('\x00 ')
+                if t:
+                    column['description'] = t
+        return {'modules': modules, 'column': column}
+
     def read_acqres(self, path):
         """Read ChemStation ACQRES.REG: instrument modules and column data.
 
@@ -537,6 +641,8 @@ class HPLCManager:
             b = f.read()
         if b[3:4] != b'\x00' or b'REGISTER FILE' not in b[:24]:
             raise ValueError(".REG file not recognized: " + os.path.basename(path))
+        if b'CHPUserObject' in b[:200]:
+            return self._read_acqres_objects(b)
         text_ok = re.compile(r'^[\x20-\x7e\xa0-\xff]+$')
 
         def string(o):
@@ -608,9 +714,44 @@ class HPLCManager:
             column['particle_um'] = values[2]
         return {'modules': modules, 'column': column}
 
+    @staticmethod
+    def _read_text(path):
+        """Text file of a .D folder: UTF-16 with BOM in the newer ChemStation, latin-1 before."""
+        with open(path, 'rb') as f:
+            b = f.read()
+        return b.decode('utf-16' if b[:2] in (b'\xff\xfe', b'\xfe\xff') else 'latin-1', 'replace')
+
+    def read_acq_txt(self, path):
+        """Method settings from acq.txt (newer ChemStation, which writes no Report00.CSV):
+        injection volume, flow, column temperature set point, solvents, gradient.
+        {} if the file is missing."""
+        if not os.path.isfile(path):
+            return {}
+        s = self._read_text(path).replace('\r\n', '\n')
+        info = {}
+        for label, pattern in (
+                ('Inj Volume', r'^Injection Volume:\s+([\d.]+ \S+)'),
+                ('Flow', r'^Flow:\s+([\d.]+ \S+)'),
+                ('Column temperature set', r'^Left Temperature Control[^\n]*\nTemperature:\s+([\d.]+ \S+)')):
+            m = re.search(pattern, s, re.M)
+            if m:
+                info[label] = m.group(1)
+        block = re.search(r'Channel\s+Name 1\s+Used\n.*?-{10,}\n(.*?)\n\s*Percent', s, re.S)
+        if block:
+            for m in re.finditer(r'^\s+([A-D]) +(.*?)\s+Yes\s*$', block.group(1), re.M):
+                info['Solvent ' + m.group(1)] = m.group(2).strip()
+        table = re.search(r'Timetable\s*\n\s+Time\s+A\s+B\s+C\s+D.*?-{10,}\n(.*?)\n\s*\n', s, re.S)
+        if table:
+            for i, line in enumerate(table.group(1).splitlines(), 1):
+                f = line.replace('Start. Cond.', '0.00').split()
+                if len(f) >= 5:
+                    info['Gradient %d' % i] = '%s min: A %s, B %s, C %s, D %s %%' % tuple(f[:5])
+        return info
+
     def read_folder_metadata(self, folder):
         """Analysis metadata from the .D folder: Report00.CSV (sample, injection, sequence,
-        pressure, flow, solvents, signals) and RUN.LOG (column temperature).
+        pressure, flow, solvents, signals) or acq.txt, RUN.LOG (column temperature) and
+        ACQRES.REG (column, modules).
 
         Returns a dict {label: value} in order of appearance; empty if the files are missing.
         """
@@ -638,10 +779,10 @@ class HPLCManager:
             # in this export 'Acq. Operator' holds the injection date, not the operator
             if info.get('Acq. Operator') == info.get('Injection Date'):
                 del info['Acq. Operator']
+        info.update(self.read_acq_txt(os.path.join(folder, 'acq.txt')))
         log = os.path.join(folder, 'RUN.LOG')
         if os.path.isfile(log):
-            with open(log, encoding='latin-1') as f:
-                temp = [float(x) for x in re.findall(r'Column temperature\s*=\s*([\d.]+)', f.read())]
+            temp = [float(x) for x in re.findall(r'Column temperature\s*=\s*([\d.]+)', self._read_text(log))]
             if temp:
                 info['Column temperature'] = ('%.1f' % temp[0] if min(temp) == max(temp)
                                               else '%.1f-%.1f' % (min(temp), max(temp))) + ' \u00b0C'
@@ -1325,7 +1466,7 @@ class HPLCManager:
             messagebox.showerror("Spectra", "Invalid numeric values.")
             return
         try:
-            y = self.extract_wavelength(d['wl'], d['S'], l, b, ref, rb)
+            y = self.extract_wavelength(d['wl'], d['S'], l, b, ref, rb, self._uv_offset(d))
         except ValueError as e:
             messagebox.showerror("Spectra", str(e))
             return
@@ -1426,7 +1567,7 @@ class HPLCManager:
             if b <= 0 or (ref is not None and rb <= 0):
                 raise ValueError("Row %d: the bandwidth must be positive." % i)
             try:
-                y = self.extract_wavelength(d['wl'], d['S'], l, b, ref, rb)
+                y = self.extract_wavelength(d['wl'], d['S'], l, b, ref, rb, self._uv_offset(d))
             except ValueError as e:
                 raise ValueError("Row %d: %s" % (i, e))
             computed.append((self._extraction_label(l, b, ref, rb), y,

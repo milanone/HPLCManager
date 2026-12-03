@@ -46,15 +46,22 @@ leave out the cursor and the dashed lines of the picked spectra.
 
 ## Supported data and limits
 
-ChemStation `.ch` version 30, DAD `.uv` version 31, and the `LCDIAG.REG` / `ACQRES.REG` registers, all
-decoded natively (no external tools; format notes in `CLAUDE.md`), plus two-column CSV.
+ChemStation `.ch` versions 30 and 130, DAD `.uv` versions 31 and 131, and both layouts of the `LCDIAG.REG` /
+`ACQRES.REG` registers, all decoded natively (no external tools; format notes in `CLAUDE.md`), plus
+two-column CSV.
 
-These formats were worked out from **one** ChemStation Rev. A.10.02 run (1100 series, DAD G1315B, 200-600 nm
-at 2 nm). Other ChemStation versions, detectors or methods may not load; if a folder does not, open an
-issue with the file names and sizes. Known limits:
+These formats were worked out from **one run each** of ChemStation Rev. A.10.02 (1100 series, DAD G1315B,
+200-600 nm at 2 nm) and ChemStation D.07.39 (DAD G7115A, 190-800 nm at 2 nm). Other ChemStation versions,
+detectors or methods may not load; if a folder does not, open an issue with the file names and sizes. Known
+limits:
 
-- The extracted traces match the signals ChemStation recorded within about 0.2 mAU (RMS) on that run, but the
-  wavelength axis needs an empirical +0.45 nm shift that is not read from the files.
+- For D.07 folders the ChemStation peak tables (`IRReport`) are not read, so no ChemStation peaks are marked;
+  method settings come from `acq.txt`.
+- On the D.07 run the extracted traces match the recorded signals within 0.5 mAU (RMS); the largest single
+  deviation is 13 mAU on a 720 mAU signal.
+
+- On the A.10.02 run the extracted traces match the recorded signals within about 0.2 mAU (RMS), with an
+  empirical +0.45 nm shift of the wavelength axis that is not read from the files (no shift for D.07 files).
 - Peak areas are close to ChemStation's for isolated peaks (the main peak is within 1%) and lower for
   overlapping or small ones: ChemStation's integrator is not replicated.
 - The column size and the time origin of the instrument curves are inferred, not read from a labelled field.

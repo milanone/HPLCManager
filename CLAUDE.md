@@ -6,7 +6,7 @@ Drive mirror, how he works) are in `..\CLAUDE.md`; this file has the project-spe
 
 ## Purpose and priorities
 
-Viewer for Agilent ChemStation HPLC-DAD data (Rev. A.10.02, 1100 series, DAD G1315B). The central use case:
+Viewer for Agilent ChemStation HPLC-DAD data (Rev. A.10.02, 1100 series, DAD G1315B; D.07.39, DAD G7115A). The central use case:
 **open a raw `.D` folder, choose wavelength, bandwidth and reference (on/off), see the extracted trace, click
 the chromatogram to see the spectrum at that time**. ChemStation only exports the signals chosen before the
 acquisition even though the DAD spectra are all in the folder; OpenChrom (tried before) failed Francesco on
@@ -87,7 +87,27 @@ changes it later. Fallbacks without it: the live plot gets a plain grid (no Orig
 `save_figure_image` / `save_figure_pickle` write, and 'Edit Figure' offers to locate it (`_need_plotstylekit`).
 `tests/test_plotstylekit.py` drives all of this with answers in place of the dialogs.
 
-## ChemStation file formats (all verified on one run, `009-0201.D`)
+## ChemStation D.07 folders (`.ch` 130, `.uv` 131; verified on one run, 03/12/2026)
+
+Sample in `example data/` (gitignored; any folder there with `acq.txt` is used by
+`tests/test_chemstation_d07.py`). D.07.39, DAD G7115A, 190-800 nm step 2 nm, 9300 spectra, 400 ms, 62 min.
+- **Header** (`.ch` and `.uv`): version as ASCII Pascal string at 0 (`130`/`131`), then Pascal strings with the
+  length in characters + **UTF-16LE** at 0x15B (type), 0x35A (sample), 0x957 (date), 0x9BC (module), 0xA0E (method),
+  0xFD7 (vial); `.ch` signal description at 0x1075. **Scale factor** = big-endian double (1000/2^21, value x factor
+  = mAU) at 0x127C (`.ch`) and 0xC0D (`.uv`).
+- **Data**: `.ch` from 0x1800, same segments as version 30; `.uv` records from 0x1000, same as version 31.
+  `.ch` and `.uv` have identical time points.
+- **Extraction**: no wavelength shift (`_uv_offset`). RMS against `DAD1A..E.ch`: 0.15 / 0.07 / 0.02 / 0.44 / 0.05 mAU
+  (max 13 mAU on the 720 mAU signal D). The best shift per signal ranges from -0.55 to +0.6 nm.
+- **`LCDIAG.REG`**: serialized objects (`CHPUserObject`), arrays of float64, see `_read_diagnostics_objects`.
+  Pressure, flow, solvents A-D and piston direction (unit empty: only in the CSV export); no thermostat curve.
+  The composition matches the method timetable.
+- **`ACQRES.REG`**: UTF-16 strings (stored length = characters + 1); modules and `ColDescription`.
+- **Method settings**: `acq.txt` (UTF-16) replaces `Report00.CSV`. `RUN.LOG` is UTF-16.
+- **Not read**: `IRReport.TXT/PDF` (reports and peak tables), `*.macaml`, `sequence.acam_`, `SAMPLE.XML`, `DA.M`.
+  The sample run's report is an ESTD short report: peak tables were not examined.
+
+## ChemStation A.10 file formats (all verified on one run, `009-0201.D`)
 
 Software: **Agilent ChemStation Rev. A.10.02 [1757]** (`.ch` version 30, `.uv` version 31), "Instrument 1" with a
 **DAD (G1315B)**, 1100 series modules, solvents H2O+H3PO4 / ACN. Sample: 30/09/2026, method `POLIFENB.M`, 20 uL,
@@ -129,8 +149,8 @@ Everything **big-endian**.
   ChemStation baseline lies **below** the local minimum of the signal, and beyond 80 min it is negative (-10/-40
   mAU): comparing heights and areas would require replicating the integrator. Many peaks are shoulders (apex not
   coinciding with the RT).
-- Open: the 1/2000 factor is inferred, not read from a header field. Other `.ch` versions (130/179/181) have a
-  different layout: confirm on other samples.
+- Open: the 1/2000 factor is inferred, not read from a header field. Other `.ch` versions (179/181) are not
+  supported.
 
 ### `dad1.uv` format, version 31
 The full DAD cube: one spectrum per instant, here **13493 spectra x 201 wavelengths (200-600 nm, step 2 nm)**,
