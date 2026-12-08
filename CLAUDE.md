@@ -80,6 +80,8 @@ prefilled from the metadata; the cell path only from the newer `LCDIAG.REG` (`re
 
 **ChemStation revision** (`read_software_version`): `Rev. ... [n]` from the first `.ch` header or `ACQRES.REG`;
 `D.07.39` / `A.05.09` in the same files are module firmware.
+The year beside it (`CHEMSTATION_YEARS`: A.10.02 2003, LTS 01.11 2022) was chosen by Francesco; no official document read
+gives either date (the LTS 01.11 release notes only carry the date of their latest edition).
 
 **Instrument data.** `read_diagnostics()` (LCDIAG.REG) and `read_acqres()` (ACQRES.REG) read the `.REG`
 registers; `read_folder_metadata()` adds Report00.CSV, RUN.LOG and the column/modules to the metadata (shown

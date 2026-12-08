@@ -764,6 +764,13 @@ class HPLCManager:
         v = struct.unpack('<d', b[o:o + 8])[0]
         return v if 0.5 <= v <= 100 else None
 
+    # Release year shown beside the ChemStation revision; other revisions are shown without one.
+    CHEMSTATION_YEARS = {'Rev. A.10.02': 2003, 'Rev. LTS 01.11': 2022}
+
+    def _with_year(self, version):
+        year = self.CHEMSTATION_YEARS.get(version.split(' [')[0])
+        return '%s (%d)' % (version, year) if year else version
+
     def read_software_version(self, folder):
         """ChemStation revision that acquired the folder ('Rev. A.10.02 [1757]'), from the header
         of a .ch file or, failing that, from ACQRES.REG; None if not recorded. The other version
@@ -813,7 +820,7 @@ class HPLCManager:
                 del info['Acq. Operator']
         version = self.read_software_version(folder)
         if version:
-            info['ChemStation'] = version
+            info['ChemStation'] = self._with_year(version)
         info.update(self.read_acq_txt(os.path.join(folder, 'acq.txt')))
         cell = self.read_cell_path(folder)
         if cell:

@@ -135,6 +135,11 @@ class TestSynthetic(unittest.TestCase):
         self.write("dad1A.ch", b)                            # the signal file comes first
         self.assertEqual(self.app.read_software_version(self.tmp.name), "Rev. A.10.02 [1757]")
 
+    def test_release_year(self):
+        self.assertEqual(self.app._with_year("Rev. LTS 01.11 [265]"), "Rev. LTS 01.11 [265] (2022)")
+        self.assertEqual(self.app._with_year("Rev. A.10.02 [1757]"), "Rev. A.10.02 [1757] (2003)")
+        self.assertEqual(self.app._with_year("Rev. B.04.03 [16]"), "Rev. B.04.03 [16]")
+
     def test_acq_txt(self):
         text = ("Flow:                 1.000 mL/min\n"
                 "      Channel               Name 1   Used\n\n----------\n"
