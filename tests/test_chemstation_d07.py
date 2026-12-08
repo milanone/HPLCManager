@@ -1,4 +1,4 @@
-"""Tests for the files of the newer ChemStation (D.07): .ch version 130, .uv version 131,
+"""Tests for the files of the newer ChemStation (Rev. LTS 01.11): .ch version 130, .uv version 131,
 the object-based LCDIAG.REG / ACQRES.REG registers and acq.txt.
 
 Synthetic files (no real data, no Tk) and, if present, a real folder in 'example data'
@@ -125,6 +125,16 @@ class TestSynthetic(unittest.TestCase):
         self.assertEqual(r["column"]["description"], description)
         self.assertEqual(r["modules"][0]["part"], "G0000A")
 
+    def test_software_version(self):
+        self.assertIsNone(self.app.read_software_version(self.tmp.name))
+        self.write("ACQRES.REG", REG_HEAD + reg_strings("D.07.39 [0003]", "Rev. LTS 09.99 [1] Copyright"))
+        self.assertEqual(self.app.read_software_version(self.tmp.name), "Rev. LTS 09.99 [1]")
+        b = bytearray(0x400)
+        b[0x160:0x174] = b"A.05.09 Rev. A.10.02"
+        b[0x174:0x17b] = b" [1757]"
+        self.write("dad1A.ch", b)                            # the signal file comes first
+        self.assertEqual(self.app.read_software_version(self.tmp.name), "Rev. A.10.02 [1757]")
+
     def test_acq_txt(self):
         text = ("Flow:                 1.000 mL/min\n"
                 "      Channel               Name 1   Used\n\n----------\n"
@@ -142,7 +152,7 @@ class TestSynthetic(unittest.TestCase):
         self.assertEqual(info["Column temperature set"], "25.0 °C")
 
 
-@unittest.skipUnless(SAMPLES, "no real ChemStation D.07 folder in 'example data'")
+@unittest.skipUnless(SAMPLES, "no real ChemStation LTS folder in 'example data'")
 class TestRealFolder(unittest.TestCase):
     def test_extraction_matches_recorded_signals(self):
         app = hplc.HPLCManager.__new__(hplc.HPLCManager)

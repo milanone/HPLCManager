@@ -31,7 +31,14 @@ available.
 **Peaks.** Detection and integration with a table (RT, height, area, area %); red triangles mark the peaks
 ChemStation reported, for comparison. Also Smoothing (Savitzky-Golay), Trim, Normalize.
 
-**Instrument data.** The metadata panel shows the sample, method, column (description, size, particle
+**Concentration from the molar absorption coefficient.** Select one or more peaks in the table, enter
+epsilon (L/mol/cm) and, optionally, the molar mass: the amount is *n = flow x area / (epsilon x cell
+path)*, the concentration refers to the injected solution, and with the molar mass the injected nanograms
+are given too. Flow and injected volume come from the folder; the cell path too for LTS 01.11 folders (to be
+typed otherwise). Epsilon must refer to the wavelength and bandwidth of the trace and to the mobile phase:
+the result is an estimate, not a substitute for a calibration with a standard.
+
+**Instrument data.** The metadata panel shows the sample, method, ChemStation revision, column (description, size, particle
 size) and the instrument modules, read from `ACQRES.REG`. *Instrument curves* plots what the instrument
 recorded during the run, from `LCDIAG.REG`: pressure, solvent composition (gradient), flow and column
 temperature, on a common time axis.
@@ -51,21 +58,21 @@ ChemStation `.ch` versions 30 and 130, DAD `.uv` versions 31 and 131, and both l
 two-column CSV.
 
 These formats were worked out from **one run each** of ChemStation Rev. A.10.02 (1100 series, DAD G1315B,
-200-600 nm at 2 nm) and ChemStation D.07.39 (DAD G7115A, 190-800 nm at 2 nm). Other ChemStation versions,
+200-600 nm at 2 nm) and ChemStation Rev. LTS 01.11 (DAD G7115A, 190-800 nm at 2 nm). Other ChemStation versions,
 detectors or methods may not load; if a folder does not, open an issue with the file names and sizes. Known
 limits:
 
-- For D.07 folders the ChemStation peak tables (`IRReport`) are not read, so no ChemStation peaks are marked;
+- For LTS 01.11 folders the ChemStation peak tables (`IRReport`) are not read, so no ChemStation peaks are marked;
   method settings come from `acq.txt`.
-- On the D.07 run the extracted traces match the recorded signals within 0.5 mAU (RMS); the largest single
+- On the LTS 01.11 run the extracted traces match the recorded signals within 0.5 mAU (RMS); the largest single
   deviation is 13 mAU on a 720 mAU signal.
 
 - On the A.10.02 run the extracted traces match the recorded signals within about 0.2 mAU (RMS), with an
-  empirical +0.45 nm shift of the wavelength axis that is not read from the files (no shift for D.07 files).
+  empirical +0.45 nm shift of the wavelength axis that is not read from the files (no shift for LTS 01.11 files).
 - Peak areas are close to ChemStation's for isolated peaks (the main peak is within 1%) and lower for
   overlapping or small ones: ChemStation's integrator is not replicated.
 - The column size and the time origin of the instrument curves are inferred, not read from a labelled field.
-- No calibration / quantification yet.
+- No calibration with standards: quantification only through a known molar absorption coefficient.
 
 ## Running
 

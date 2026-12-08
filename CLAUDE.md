@@ -6,7 +6,7 @@ Drive mirror, how he works) are in `..\CLAUDE.md`; this file has the project-spe
 
 ## Purpose and priorities
 
-Viewer for Agilent ChemStation HPLC-DAD data (Rev. A.10.02, 1100 series, DAD G1315B; D.07.39, DAD G7115A). The central use case:
+Viewer for Agilent ChemStation HPLC-DAD data (Rev. A.10.02, 1100 series, DAD G1315B; Rev. LTS 01.11, module firmware D.07.39, DAD G7115A). The central use case:
 **open a raw `.D` folder, choose wavelength, bandwidth and reference (on/off), see the extracted trace, click
 the chromatogram to see the spectrum at that time**. ChemStation only exports the signals chosen before the
 acquisition even though the DAD spectra are all in the folder; OpenChrom (tried before) failed Francesco on
@@ -70,6 +70,17 @@ mAU*s. Close to ChemStation for isolated peaks (main peak 101%), 50-90% for over
 integrator is not replicated. Also Smoothing, Trim, Normalize (each derived trace is a new entry and sets
 `self._dirty`).
 
+**Concentration** (`quantify`, static: Beer-Lambert integrated over the peak, flow x area / (eps x path)): fields
+under the peak table (`_build_quant_panel`), applied to the peaks selected in that table (`_pk_quantify`); the
+result and its parameters are stored in `peak['quant']` (so in sessions and in the peaks CSV) and are lost when the
+peaks are detected again. The table follows the trace selected in the list (`_pk_trace`). Flow and volume are
+prefilled from the metadata; the cell path only from the newer `LCDIAG.REG` (`read_cell_path`, `CellPathlength`,
+10 mm in the sample): not found in the A.10 sample's metadata, so that field stays to be typed. Tests:
+`tests/test_quantify.py` (no window). Never compared with a standard of known concentration.
+
+**ChemStation revision** (`read_software_version`): `Rev. ... [n]` from the first `.ch` header or `ACQRES.REG`;
+`D.07.39` / `A.05.09` in the same files are module firmware.
+
 **Instrument data.** `read_diagnostics()` (LCDIAG.REG) and `read_acqres()` (ACQRES.REG) read the `.REG`
 registers; `read_folder_metadata()` adds Report00.CSV, RUN.LOG and the column/modules to the metadata (shown
 first: Sample, Date, Method, Column...). `open_instrument_curves()` is the stacked-curves window (grouped by unit);
@@ -88,10 +99,10 @@ changes it later. Fallbacks without it: the live plot gets a plain grid (no Orig
 `save_figure_image` / `save_figure_pickle` write, and 'Edit Figure' offers to locate it (`_need_plotstylekit`).
 `tests/test_plotstylekit.py` drives all of this with answers in place of the dialogs.
 
-## ChemStation D.07 folders (`.ch` 130, `.uv` 131; verified on one run, 03/12/2026)
+## ChemStation LTS 01.11 folders (`.ch` 130, `.uv` 131; verified on one run, 03/12/2026)
 
 Sample in `example data/` (gitignored; any folder there with `acq.txt` is used by
-`tests/test_chemstation_d07.py`). D.07.39, DAD G7115A, 190-800 nm step 2 nm, 9300 spectra, 400 ms, 62 min.
+`tests/test_chemstation_d07.py`). Rev. LTS 01.11, module firmware D.07.39, DAD G7115A, 190-800 nm step 2 nm, 9300 spectra, 400 ms, 62 min.
 - **Header** (`.ch` and `.uv`): version as ASCII Pascal string at 0 (`130`/`131`), then Pascal strings with the
   length in characters + **UTF-16LE** at 0x15B (type), 0x35A (sample), 0x957 (date), 0x9BC (module), 0xA0E (method),
   0xFD7 (vial); `.ch` signal description at 0x1075. **Scale factor** = big-endian double (1000/2^21, value x factor

@@ -748,6 +748,38 @@ class HPLCManager:
                     info['Gradient %d' % i] = '%s min: A %s, B %s, C %s, D %s %%' % tuple(f[:5])
         return info
 
+    def read_cell_path(self, folder):
+        """DAD flow cell path length in mm, from the 'CellPathlength' field of the newer LCDIAG.REG
+        (name in UTF-16, 6 bytes, float64). None if the folder does not record it."""
+        path = os.path.join(folder, 'LCDIAG.REG')
+        if not os.path.isfile(path):
+            return None
+        with open(path, 'rb') as f:
+            b = f.read()
+        key = 'CellPathlength'.encode('utf-16-le')
+        i = b.find(key)
+        o = i + len(key) + 6
+        if i < 0 or o + 8 > len(b):
+            return None
+        v = struct.unpack('<d', b[o:o + 8])[0]
+        return v if 0.5 <= v <= 100 else None
+
+    def read_software_version(self, folder):
+        """ChemStation revision that acquired the folder ('Rev. A.10.02 [1757]'), from the header
+        of a .ch file or, failing that, from ACQRES.REG; None if not recorded. The other version
+        numbers in the same files (e.g. 'D.07.39') are the firmware of the modules."""
+        names = os.listdir(folder)
+        files = sorted(f for f in names if f.lower().endswith('.ch'))[:1]
+        files += [f for f in names if f.lower() == 'acqres.reg']
+        for name in files:
+            with open(os.path.join(folder, name), 'rb') as f:
+                b = f.read(0x20000)
+            for encoded in (b, b.replace(b'\x00', b'')):           # latin-1, then UTF-16 strings
+                m = re.search(rb'Rev\. [A-Za-z0-9. ]{1,20}\[\d+\]', encoded)
+                if m:
+                    return m.group().decode('latin-1')
+        return None
+
     def read_folder_metadata(self, folder):
         """Analysis metadata from the .D folder: Report00.CSV (sample, injection, sequence,
         pressure, flow, solvents, signals) or acq.txt, RUN.LOG (column temperature) and
@@ -779,7 +811,13 @@ class HPLCManager:
             # in this export 'Acq. Operator' holds the injection date, not the operator
             if info.get('Acq. Operator') == info.get('Injection Date'):
                 del info['Acq. Operator']
+        version = self.read_software_version(folder)
+        if version:
+            info['ChemStation'] = version
         info.update(self.read_acq_txt(os.path.join(folder, 'acq.txt')))
+        cell = self.read_cell_path(folder)
+        if cell:
+            info['Cell path length'] = '%g mm' % cell
         log = os.path.join(folder, 'RUN.LOG')
         if os.path.isfile(log):
             temp = [float(x) for x in re.findall(r'Column temperature\s*=\s*([\d.]+)', self._read_text(log))]
@@ -1081,7 +1119,7 @@ class HPLCManager:
             c = self.chromatograms[n]
             self.meta.insert(tk.END, '== %s\n' % n)
             # the most used information first (sample, method, column, injection), then the rest
-            first_keys = ('Sample', 'Date', 'Method', 'Column', 'Column size', 'Inj Volume', 'Location', 'Signal')
+            first_keys = ('Sample', 'Date', 'Method', 'ChemStation', 'Column', 'Column size', 'Inj Volume', 'Location', 'Signal')
             order = [k for k in first_keys if k in c['info']] + [k for k in c['info'] if k not in first_keys]
             for k in order:
                 self.meta.insert(tk.END, '%-19s %s\n' % (k, c['info'][k]))
@@ -1183,6 +1221,30 @@ class HPLCManager:
             return None
         return sel[0]
 
+    @staticmethod
+    def quantify(area, flow, epsilon, path_mm, injection, molar_mass=None):
+        """Amount of analyte under a peak (Beer-Lambert integrated over the peak):
+        n = flow * area / (epsilon * path), c = n / injected volume.
+
+        area in mAU*s, flow in mL/min, epsilon in L/(mol*cm), path_mm in mm, injection in uL,
+        molar_mass in g/mol (optional). Returns {'moles', 'conc_uM', 'mass_ng' (None without
+        the molar mass)}; conc_uM is the concentration in the injected solution."""
+        values = (flow, epsilon, path_mm, injection) + (() if molar_mass is None else (molar_mass,))
+        if not all(v > 0 and np.isfinite(v) for v in values):
+            raise ValueError("Epsilon, cell path, flow, injected volume and molar mass must be positive.")
+        moles = (flow / 60000.0) * (area / 1000.0) / (epsilon * path_mm / 10.0)
+        return {'moles': moles, 'conc_uM': moles / (injection * 1e-6) * 1e6,
+                'mass_ng': None if molar_mass is None else moles * molar_mass * 1e9}
+
+    @staticmethod
+    def _leading_number(info, *keys):
+        """The number at the start of the first of `keys` found in the metadata, as text ('' if none)."""
+        for k in keys:
+            m = re.match(r'\s*([\d.]+)', str(info.get(k, '')))
+            if m:
+                return '%g' % float(m.group(1))
+        return ''
+
     def open_peaks(self):
         f = self._open_tool_panel("Peaks")
         if not HAS_SCIPY:
@@ -1197,10 +1259,10 @@ class HPLCManager:
             tk.Entry(f, textvariable=var, width=8).grid(row=r, column=1, padx=4)
         tk.Button(f, text="Detect & integrate", command=self._pk_apply).grid(row=3, column=0, columnspan=2, pady=3)
         tk.Button(f, text="Clear peaks", command=self._pk_clear).grid(row=3, column=2)
-        cols = ('n', 'rt', 'h', 'area', 'pct')
+        cols = ('n', 'rt', 'h', 'area', 'pct', 'conc')
         self.tab_peaks = ttk.Treeview(f, columns=cols, show='headings', height=12)
-        for c, t, w in (('n', '#', 30), ('rt', 'RT (min)', 70), ('h', 'Height', 65),
-                        ('area', 'Area (mAU*s)', 90), ('pct', 'Area %', 60)):
+        for c, t, w in (('n', '#', 28), ('rt', 'RT (min)', 60), ('h', 'Height', 55),
+                        ('area', 'Area (mAU*s)', 85), ('pct', 'Area %', 52), ('conc', 'c (\u00b5M)', 70)):
             self.tab_peaks.heading(c, text=t)
             self.tab_peaks.column(c, width=w, anchor='e')
         self.tab_peaks.grid(row=4, column=0, columnspan=3, sticky='ew', pady=3)
@@ -1208,9 +1270,101 @@ class HPLCManager:
         tk.Button(f, text="Export CSV", command=self.export_peaks).grid(row=5, column=1, columnspan=2, sticky='w')
         tk.Label(f, text="Baseline: straight line between the peak bases.\nRed triangles: ChemStation peaks.",
                  justify='left', fg='grey30').grid(row=6, column=0, columnspan=3, sticky='w')
+        self.tab_peaks.bind('<<TreeviewSelect>>', self._pk_show_quant)
+        self._build_quant_panel(f)
+        self._pk_trace = None
         sel = self._selected()
         if len(sel) == 1:
             self._pk_fill(sel[0])
+
+    def _build_quant_panel(self, f):
+        """Fields of the concentration calculation, below the peak table."""
+        q = tk.LabelFrame(f, text="Concentration (Beer-Lambert)")
+        q.grid(row=7, column=0, columnspan=3, sticky='ew', pady=(6, 2))
+        if not hasattr(self, 'var_q_eps'):
+            self.var_q_eps = tk.StringVar()       # kept when the panel is reopened
+            self.var_q_mw = tk.StringVar()
+        self.var_q_path, self.var_q_flow, self.var_q_inj = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        for r, (txt, var) in enumerate((("Epsilon (L/mol/cm):", self.var_q_eps),
+                                        ("Molar mass (g/mol, optional):", self.var_q_mw),
+                                        ("Cell path (mm):", self.var_q_path),
+                                        ("Flow (mL/min):", self.var_q_flow),
+                                        ("Injected volume (\u00b5L):", self.var_q_inj))):
+            tk.Label(q, text=txt).grid(row=r, column=0, sticky='w')
+            e = tk.Entry(q, textvariable=var, width=10)
+            e.grid(row=r, column=1, padx=4)
+            e.bind('<Return>', lambda ev: self._pk_quantify())
+        tk.Button(q, text="Calculate for selected peaks", command=self._pk_quantify).grid(
+            row=5, column=0, columnspan=2, pady=3)
+        self.lbl_quant = tk.Label(q, text="Select one or more peaks in the table. Epsilon must refer to the\n"
+                                          "wavelength of the trace and to the mobile phase.",
+                                  justify='left', fg='grey30', wraplength=360)
+        self.lbl_quant.grid(row=6, column=0, columnspan=2, sticky='w')
+
+    def _pk_quantify(self):
+        n = self._single_selection("Concentration")
+        if n is None:
+            return
+        if n != self._pk_trace:
+            self._pk_fill(n)
+        rows = [int(i) for i in self.tab_peaks.selection()]
+        if not rows:
+            messagebox.showinfo("Concentration", "Select one or more peaks in the table.")
+            return
+        c = self.chromatograms[n]
+        if '_norm' in n or 'Normalized' in str(c['info'].get('Processing', '')):
+            messagebox.showerror("Concentration", "A normalized trace is no longer in mAU: "
+                                 "select the original trace.")
+            return
+
+        def number(var):
+            return float(var.get().strip().replace(',', '.'))
+
+        try:
+            eps, path, flow, inj = (number(v) for v in (self.var_q_eps, self.var_q_path,
+                                                        self.var_q_flow, self.var_q_inj))
+            mw = number(self.var_q_mw) if self.var_q_mw.get().strip() else None
+        except ValueError:
+            messagebox.showerror("Concentration", "Enter numeric values for epsilon, cell path, flow and "
+                                 "injected volume (molar mass is optional).")
+            return
+        try:
+            results = {k: self.quantify(c['peaks'][k - 1]['area'], flow, eps, path, inj, mw) for k in rows}
+        except ValueError as e:
+            messagebox.showerror("Concentration", str(e))
+            return
+        for k, r in results.items():
+            c['peaks'][k - 1]['quant'] = dict(r, epsilon=eps, path_mm=path, flow=flow, injection=inj,
+                                              molar_mass=mw)
+        self._dirty = True
+        self._pk_fill(n)
+        self.tab_peaks.selection_set([str(k) for k in rows])
+        self._pk_show_quant()
+
+    def _pk_show_quant(self, event=None):
+        """Result of the selected peaks, under the fields; the epsilon used for a single peak
+        goes back into the fields."""
+        if self._pk_trace not in self.chromatograms:
+            return
+        peaks = self.chromatograms[self._pk_trace]['peaks']
+        chosen = [peaks[int(i) - 1] for i in self.tab_peaks.selection() if int(i) <= len(peaks)]
+        done = [p for p in chosen if 'quant' in p]
+        if not done:
+            return
+        if len(chosen) == 1:
+            q = done[0]['quant']
+            self.var_q_eps.set('%g' % q['epsilon'])
+            self.var_q_mw.set('' if q['molar_mass'] is None else '%g' % q['molar_mass'])
+        lines = []
+        for p in done:
+            q = p['quant']
+            text = 'Peak %d (%.3f min): %.4g mol, %.4g \u00b5M' % (p['n'], p['rt'], q['moles'], q['conc_uM'])
+            if q['mass_ng'] is not None:
+                text += ', %.4g ng injected' % q['mass_ng']
+            if p.get('y_apex', 0) > 1000:
+                text += '\n   apex above 1000 mAU: linearity to be checked'
+            lines.append(text)
+        self.lbl_quant.configure(text='\n'.join(lines), fg='black')
 
     def _pk_apply(self):
         n = self._single_selection("Peaks")
@@ -1263,10 +1417,19 @@ class HPLCManager:
         self._redraw()
 
     def _pk_fill(self, n):
+        info = self.chromatograms[n]['info']
+        if n != self._pk_trace:       # another trace: its own flow, volume and cell
+            self.var_q_flow.set(self._leading_number(info, 'Flow', 'Start Flow'))
+            self.var_q_inj.set(self._leading_number(info, 'Actual Inj Volume', 'Inj Volume'))
+            cell = self._leading_number(info, 'Cell path length')
+            if cell:
+                self.var_q_path.set(cell)
+        self._pk_trace = n
         self.tab_peaks.delete(*self.tab_peaks.get_children())
         for p in self.chromatograms[n]['peaks']:
-            self.tab_peaks.insert('', tk.END, values=(
-                p['n'], '%.3f' % p['rt'], '%.2f' % p['height'], '%.2f' % p['area'], '%.2f' % p['pct']))
+            self.tab_peaks.insert('', tk.END, iid=str(p['n']), values=(
+                p['n'], '%.3f' % p['rt'], '%.2f' % p['height'], '%.2f' % p['area'], '%.2f' % p['pct'],
+                '%.4g' % p['quant']['conc_uM'] if 'quant' in p else ''))
 
     def _pk_clear(self):
         n = self._single_selection("Peaks")
@@ -1276,7 +1439,7 @@ class HPLCManager:
             self._redraw()
 
     def _pk_copy(self):
-        rows = ['#\tRT (min)\tHeight\tArea (mAU*s)\tArea %']
+        rows = ['#\tRT (min)\tHeight\tArea (mAU*s)\tArea %\tc (\u00b5M)']
         rows += ['\t'.join(str(v) for v in self.tab_peaks.item(i, 'values'))
                   for i in self.tab_peaks.get_children()]
         self.root.clipboard_clear()
@@ -1520,6 +1683,9 @@ class HPLCManager:
         (wavelength, bandwidth, reference) go back into the panel fields, ready to be modified."""
         self._update_metadata()
         sel = self._selected()
+        if len(sel) == 1 and getattr(self, 'tab_peaks', None) is not None and self.tab_peaks.winfo_exists() \
+                and sel[0] != self._pk_trace:
+            self._pk_fill(sel[0])
         if len(sel) != 1 or not hasattr(self, 'var_sp_l'):
             return
         e = self.chromatograms[sel[0]].get('estr')
@@ -1880,7 +2046,13 @@ class HPLCManager:
         rows = []
         for n, c in self.chromatograms.items():
             for p in c['peaks']:
-                rows.append({'Trace': n, 'Source': 'HPLCManager', 'Peak': p['n'], 'RT (min)': p['rt'],
+                q = p.get('quant')
+                extra = {} if q is None else {
+                    'Epsilon (L/mol/cm)': q['epsilon'], 'Cell path (mm)': q['path_mm'],
+                    'Flow (mL/min)': q['flow'], 'Injected volume (uL)': q['injection'],
+                    'Molar mass (g/mol)': q['molar_mass'], 'Amount (mol)': q['moles'],
+                    'Concentration (uM)': q['conc_uM'], 'Mass injected (ng)': q['mass_ng']}
+                rows.append({**extra, 'Trace': n, 'Source': 'HPLCManager', 'Peak': p['n'], 'RT (min)': p['rt'],
                               'Height (mAU)': p['height'], 'Area (mAU*s)': p['area'],
                               'Area %': p['pct'], 'Start (min)': p['start'], 'End (min)': p['end'],
                               'Width (min)': np.nan, 'Type': ''})
@@ -1889,9 +2061,12 @@ class HPLCManager:
                               'Height (mAU)': p['height'], 'Area (mAU*s)': p['area'],
                               'Area %': p['area_pct'], 'Start (min)': np.nan, 'End (min)': np.nan,
                               'Width (min)': p['width'], 'Type': p['kind']})
-        return pd.DataFrame(rows, columns=['Trace', 'Source', 'Peak', 'RT (min)', 'Height (mAU)',
-                                            'Area (mAU*s)', 'Area %', 'Start (min)', 'End (min)',
-                                            'Width (min)', 'Type'])
+        columns = ['Trace', 'Source', 'Peak', 'RT (min)', 'Height (mAU)', 'Area (mAU*s)', 'Area %',
+                   'Start (min)', 'End (min)', 'Width (min)', 'Type']
+        if any('Amount (mol)' in r for r in rows):
+            columns += ['Epsilon (L/mol/cm)', 'Cell path (mm)', 'Flow (mL/min)', 'Injected volume (uL)',
+                        'Molar mass (g/mol)', 'Amount (mol)', 'Concentration (uM)', 'Mass injected (ng)']
+        return pd.DataFrame(rows, columns=columns)
 
     def spectra_table(self):
         """DataFrame of the picked and selected (ticked) spectra in the spectra window:
