@@ -60,6 +60,9 @@ the spectra window (`_sp_window`) lists them with a checkbox (`_sp_toggle`) and 
 (`_sp_remove`). The dashed pick lines on the chromatogram (`gid='marker'`) come from
 `_visible_markers()` / `_update_markers()`, without a full redraw (zoom kept) and are removed from saved
 figures (`_copy_figure`). Time-wavelength map: `_sp_map`.
+The wavelength range (panel fields `var_sp_w0` / `var_sp_w1`, empty = no limit; `_sp_wl_slice()`) is applied when a
+spectrum is picked, so `_chosen_spectra` and the CSV hold only that range (older picks keep theirs), and to the map;
+not to *Export Full DAD Data*. Tests: `tests/test_spectra_range.py` (no window).
 
 **Plot.** The trace legend is fixed at `upper right` (with `best` matplotlib recomputes it on every redraw and it
 jumps when the cursor line passes over it); the cursor readout sits right under it, anchored to the same edge.

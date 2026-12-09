@@ -24,7 +24,9 @@ bandwidth and an optional reference (every row has its own); all are extracted i
 
 **Spectra.** Click on the chromatogram (also while the toolbar's zoom/pan is active; dragging still
 zooms/pans; Shift+click works even with the checkbox off) to see the spectrum at that time. A dashed line
-marks each picked time. In the spectra window a list on the right lets you untick a spectrum to hide it
+marks each picked time. The wavelength range of the spectra is chosen beforehand in the panel (*Spectrum
+range*, from / to; empty = the whole acquired range): it applies to the spectra picked afterwards, to their CSV
+export and to the time-wavelength map. In the spectra window a list on the right lets you untick a spectrum to hide it
 (its dashed line and the CSV export follow) or remove it with the cross. A time-wavelength map is also
 available.
 

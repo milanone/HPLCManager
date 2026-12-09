@@ -1557,6 +1557,8 @@ class HPLCManager:
         self.var_sp_rb = tk.StringVar(value='100')
         self.var_sp_use_ref = tk.BooleanVar(value=False)     # reference off by default
         self.var_sp_t = tk.StringVar(value='4.35')
+        self.var_sp_w0 = tk.StringVar(value='')     # range of the picked spectra (nm): empty = all
+        self.var_sp_w1 = tk.StringVar(value='')
 
     def open_spectra(self):
         f = self._open_tool_panel("Detector signal (DAD)")
@@ -1599,17 +1601,44 @@ class HPLCManager:
         tk.Label(f, text="Spectrum at (min)").grid(row=7, column=0, sticky='w')
         tk.Entry(f, textvariable=self.var_sp_t, width=7).grid(row=7, column=1)
         tk.Button(f, text="Show", command=self._sp_show).grid(row=7, column=2)
+        tk.Label(f, text="Spectrum range (nm)").grid(row=8, column=0, sticky='w')
+        tk.Entry(f, textvariable=self.var_sp_w0, width=7).grid(row=8, column=1)
+        tk.Entry(f, textvariable=self.var_sp_w1, width=7).grid(row=8, column=2)
+        tk.Label(f, text="From / to; empty = whole acquired range (%g-%g nm).\nApplies to the spectra picked next and to the map."
+                         % (d['wl'][0], d['wl'][-1]), justify='left', fg='grey30').grid(
+            row=9, column=0, columnspan=3, sticky='w')
         tk.Checkbutton(f, text="Click on plot shows the spectrum\n(Shift+click works even if unticked)", justify="left",
-                       variable=self.var_click_spec).grid(row=8, column=0, columnspan=3, sticky='w')
+                       variable=self.var_click_spec).grid(row=10, column=0, columnspan=3, sticky='w')
         tk.Button(f, text="Time-wavelength map", command=self._sp_map).grid(
-            row=9, column=0, columnspan=3, pady=3)
+            row=11, column=0, columnspan=3, pady=3)
         tk.Button(f, text="Export picked spectra (CSV)", command=self.export_spectra).grid(
-            row=10, column=0, columnspan=3, pady=1)
+            row=12, column=0, columnspan=3, pady=1)
 
     def _sp_ref_state(self):
         state = 'normal' if self.var_sp_use_ref.get() else 'disabled'
         self.e_rl.config(state=state)
         self.e_rb.config(state=state)
+
+    def _sp_wl_slice(self, d):
+        """Indices of the wavelengths of dataset `d` inside the range typed in the panel (empty field =
+        no limit on that side). ValueError, in words, if the text is not a number or no point is left."""
+        def limit(var, default):
+            text = var.get().strip().replace(',', '.')
+            if not text:
+                return default
+            try:
+                return float(text)
+            except ValueError:
+                raise ValueError("The wavelength range must be numeric (from / to, in nm).")
+
+        lo, hi = limit(self.var_sp_w0, -np.inf), limit(self.var_sp_w1, np.inf)
+        if lo > hi:
+            lo, hi = hi, lo
+        idx = np.where((d['wl'] >= lo) & (d['wl'] <= hi))[0]
+        if len(idx) < 2:
+            raise ValueError("The range %g-%g nm contains fewer than two points of the acquired spectra "
+                             "(%g-%g nm)." % (lo, hi, d['wl'][0], d['wl'][-1]))
+        return idx
 
     def _sp_dataset(self):
         return self.spectra.get(self.var_sp_set.get()) if hasattr(self, 'var_sp_set') else None
@@ -1982,13 +2011,18 @@ class HPLCManager:
         if d is None:
             return
         k = int(np.argmin(np.abs(d['t'] - t_min)))
+        try:
+            idx = self._sp_wl_slice(d)
+        except ValueError as e:
+            messagebox.showerror("Spectra", str(e))
+            return
         w = self._sp_window()
         colors = matplotlib.rcParams['axes.prop_cycle'].by_key()['color']
         color = colors[self._sp_color_n % len(colors)]
         self._sp_color_n += 1
         t = float(d['t'][k])
-        line, = w.ax.plot(d['wl'], d['S'][k], lw=1, color=color, label='%.3f min' % t)
-        chosen = {'dataset': self.var_sp_set.get(), 't': t, 'wl': d['wl'].copy(), 'y': d['S'][k].copy(),
+        line, = w.ax.plot(d['wl'][idx], d['S'][k][idx], lw=1, color=color, label='%.3f min' % t)
+        chosen = {'dataset': self.var_sp_set.get(), 't': t, 'wl': d['wl'][idx].copy(), 'y': d['S'][k][idx].copy(),
                   'color': color, 'visible': True, 'line': line}
         self._chosen_spectra.append(chosen)
         self._sp_list_row(w, chosen)
@@ -2029,14 +2063,20 @@ class HPLCManager:
         d = self._sp_dataset()
         if d is None:
             return
+        try:
+            idx = self._sp_wl_slice(d)
+        except ValueError as e:
+            messagebox.showerror("Time-wavelength map", str(e))
+            return
         w = tk.Toplevel(self.root)
         w.title("Time-wavelength map")
         w.geometry("800x520")
         fig = Figure()
         ax = fig.add_subplot(111)
-        lim = float(np.percentile(np.abs(d['S']), 99))
-        im = ax.imshow(d['S'].T, aspect='auto', origin='lower', cmap='viridis', vmin=0, vmax=lim,
-                       extent=[d['t'][0], d['t'][-1], d['wl'][0], d['wl'][-1]])
+        S, wl = d['S'][:, idx], d['wl'][idx]
+        lim = float(np.percentile(np.abs(S), 99))
+        im = ax.imshow(S.T, aspect='auto', origin='lower', cmap='viridis', vmin=0, vmax=lim,
+                       extent=[d['t'][0], d['t'][-1], wl[0], wl[-1]])
         ax.set_xlabel("Time (min)")
         ax.set_ylabel("Wavelength (nm)")
         fig.colorbar(im, ax=ax, label="mAU")
