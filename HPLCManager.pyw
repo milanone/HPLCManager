@@ -839,10 +839,12 @@ class HPLCManager:
                 r = None
             if r:
                 c = r['column']
+                # the column registered in ChemStation (tag reader or column table): not necessarily the
+                # one mounted, if the registration was not updated
                 if c.get('description'):
-                    info['Column'] = c['description']
+                    info['Column (ChemStation)'] = c['description']
                 if 'length_mm' in c:
-                    info['Column size'] = '%g x %g mm%s' % (c['length_mm'], c['diameter_mm'], (
+                    info['Col. size (ChemStation)'] = '%g x %g mm%s' % (c['length_mm'], c['diameter_mm'], (
                         ', %g um' % c['particle_um']) if 'particle_um' in c else '')
                 for m in r['modules']:
                     info[m['name']] = '%s, S/N %s, FW %s' % (m['part'], m['serial'], m['firmware'])
@@ -1126,15 +1128,16 @@ class HPLCManager:
             c = self.chromatograms[n]
             self.meta.insert(tk.END, '== %s\n' % n)
             # the most used information first (sample, method, column, injection), then the rest
-            first_keys = ('Sample', 'Date', 'Method', 'ChemStation', 'Column', 'Column size', 'Inj Volume', 'Location', 'Signal')
+            first_keys = ('Sample', 'Date', 'Method', 'ChemStation', 'Column (ChemStation)', 'Col. size (ChemStation)',
+                          'Column', 'Column size', 'Inj Volume', 'Location', 'Signal')   # the last two: older sessions
             order = [k for k in first_keys if k in c['info']] + [k for k in c['info'] if k not in first_keys]
             for k in order:
-                self.meta.insert(tk.END, '%-19s %s\n' % (k, c['info'][k]))
+                self.meta.insert(tk.END, '%-23s %s\n' % (k, c['info'][k]))
             df = c['df']
-            self.meta.insert(tk.END, '%-19s %d (%.2f - %.2f min)\n' % (
+            self.meta.insert(tk.END, '%-23s %d (%.2f - %.2f min)\n' % (
                 'Points', len(df), df.index[0], df.index[-1]))
             if c['cs_peaks']:
-                self.meta.insert(tk.END, '%-19s %d\n' % ('ChemStation peaks', len(c['cs_peaks'])))
+                self.meta.insert(tk.END, '%-23s %d\n' % ('ChemStation peaks', len(c['cs_peaks'])))
         self.meta.config(state='disabled')
         # the selected sample name (or names) also appears in the window title
         samples = []
@@ -1925,6 +1928,8 @@ class HPLCManager:
         tk.Label(w.f_picked, text="Picked spectra", font=('Segoe UI', 10, 'bold')).pack(anchor='w', padx=6, pady=(6, 0))
         tk.Label(w.f_picked, text="untick = hide, \u2715 = remove", fg='grey30').pack(anchor='w', padx=6)
         tk.Button(w.f_picked, text="Clear all", command=self._sp_clear).pack(side=tk.BOTTOM, pady=6)
+        self._sp_build_smoothing(w.f_picked)
+        self._sp_build_despike(w.f_picked)
         cv = tk.Canvas(w.f_picked, highlightthickness=0)
         sb = ttk.Scrollbar(w.f_picked, orient='vertical', command=cv.yview)
         cv.configure(yscrollcommand=sb.set)
@@ -1946,6 +1951,260 @@ class HPLCManager:
         self._spec_win = w
         return w
 
+    @staticmethod
+    def smooth_boxcar(y, window, passes=3):
+        """Moving average of `window` points repeated `passes` times (close to a Gaussian), with
+        mirrored edges; the same filter as LabSpectrumManager's Smoothing."""
+        y = np.asarray(y, dtype=float)
+        window = int(max(1, min(window, len(y))))
+        if window <= 1:
+            return y.copy()
+        if window % 2 == 0:
+            window += 1
+        half = window // 2
+        out = y
+        for _ in range(passes):
+            padded = np.pad(out, half, mode='reflect')
+            csum = np.cumsum(np.insert(padded, 0, 0.0))
+            out = (csum[window:] - csum[:-window]) / window
+        return out
+
+    @staticmethod
+    def savgol(y, window, polyorder=2):
+        """Savitzky-Golay filter in plain numpy (local polynomial fit, convolution with the central row
+        of the pseudo-inverse); the edges are extended by odd reflection, which continues the local
+        trend without kinks. Same filter as LabSpectrumManager's Smoothing."""
+        y = np.asarray(y, dtype=float)
+        n = len(y)
+        window = int(window)
+        if window % 2 == 0:
+            window += 1
+        if window > n:
+            window = n if n % 2 == 1 else n - 1
+        if window < 3 or window <= polyorder + 1:
+            return y.copy()
+        half = window // 2
+        j = np.arange(-half, half + 1)
+        kernel = np.linalg.pinv(np.vander(j, polyorder + 1, increasing=True))[0]
+        padded = np.pad(y, half, mode='reflect', reflect_type='odd')
+        return np.convolve(padded, kernel[::-1], mode='valid')
+
+    @staticmethod
+    def smoothing_window(n_points, amount, method='savgol', poly=2):
+        """Window (points) for the slider position `amount` (0 = none, 1 = about 10% of the points,
+        on a logarithmic scale as in LabSpectrumManager). Always odd (the filters centre the window on
+        each point, so an even width would be widened anyway: the number shown is the one used); for
+        Savitzky-Golay larger than the polynomial order + 1. 1 means no smoothing."""
+        w = int(max(1, round(max(5, n_points // 10) ** float(amount))))
+        if w > 1:
+            if method == 'savgol':
+                w = max(w, poly + 2)
+            if w % 2 == 0:
+                w += 1
+        return w
+
+    @classmethod
+    def smooth_spectrum(cls, y, amount, method='savgol', poly=2):
+        """(smoothed y, short description for the CSV header, '' if unsmoothed)."""
+        w = cls.smoothing_window(len(y), amount, method, poly)
+        if w <= 1:
+            return np.asarray(y, dtype=float).copy(), ''
+        if method == 'savgol':
+            return cls.savgol(y, w, poly), 'SG%d/%d' % (w, poly)
+        return cls.smooth_boxcar(y, w), 'MA%d' % w
+
+    def _sp_build_smoothing(self, parent):
+        """Smoothing controls of the spectra window (as in LabSpectrumManager): Amount slider, method
+        and polynomial order; every change is applied at once to all the picked spectra."""
+        if not hasattr(self, 'var_sp_sm_amount'):           # kept when the window is closed and reopened
+            self.var_sp_sm_amount = tk.DoubleVar(value=0.0)
+            self.var_sp_sm_method = tk.StringVar(value='savgol')
+            self.var_sp_sm_poly = tk.IntVar(value=2)
+        fs = tk.LabelFrame(parent, text="Smoothing")
+        fs.pack(side=tk.BOTTOM, fill=tk.X, padx=6)
+        tk.Scale(fs, variable=self.var_sp_sm_amount, from_=0.0, to=1.0, resolution=0.01, orient=tk.HORIZONTAL,
+                 length=175, label="Amount (none → strong)", command=lambda v: self._sp_apply_smoothing()).pack(
+            anchor='w', padx=2)
+        row = tk.Frame(fs)
+        row.pack(anchor='w')
+        for text, value in (("Moving avg", 'movavg'), ("Sav-Golay", 'savgol')):
+            tk.Radiobutton(row, text=text, variable=self.var_sp_sm_method, value=value,
+                           command=self._sp_apply_smoothing).pack(side=tk.LEFT)
+        row = tk.Frame(fs)
+        row.pack(anchor='w')
+        tk.Label(row, text="Poly").pack(side=tk.LEFT, padx=(4, 0))
+        self._sp_poly_buttons = []
+        for p in (2, 3, 4):
+            b = tk.Radiobutton(row, text=str(p), variable=self.var_sp_sm_poly, value=p,
+                               command=self._sp_apply_smoothing)
+            b.pack(side=tk.LEFT)
+            self._sp_poly_buttons.append(b)
+        self._sp_sm_info = tk.Label(fs, text="", fg='grey30', justify='left')
+        self._sp_sm_info.pack(anchor='w', padx=4, pady=(0, 2))
+        self._sp_apply_smoothing()
+
+    @staticmethod
+    def despike(x, y, window=11, threshold=8.0, lo=None, hi=None, whole_range=False):
+        """Spikes removed between lo and hi (nm; None = no limit), on the model of LabSpectrumManager's
+        Despike. A point is flagged when it is farther from the running median of `window` points than
+        `threshold` times the noise. The noise is the median absolute residual from that running median
+        over a window four times wider (never below the noise of the whole spectrum from its second
+        differences). LabSpectrumManager takes the median absolute deviation of the data themselves: on
+        the steep flank of a DAD band that deviation is the slope, and the spikes there were missed.
+        With whole_range every point between lo and hi is flagged (to cut out a known artefact, such as
+        the deuterium lines at 486 and 656 nm). Flagged points are replaced by linear interpolation
+        between the good ones. Returns (y_new, flagged mask)."""
+        x = np.asarray(x, dtype=float)
+        y = np.asarray(y, dtype=float)
+        none = np.zeros(len(y), dtype=bool)
+        inside = np.ones(len(x), dtype=bool)
+        if lo is not None:
+            inside &= x >= lo
+        if hi is not None:
+            inside &= x <= hi
+        if whole_range:
+            flagged = inside
+        else:
+            window = max(3, int(window) | 1)
+            window = min(window, len(y) if len(y) % 2 else len(y) - 1)
+            if window < 3:
+                return y.copy(), none
+            view = np.lib.stride_tricks.sliding_window_view
+            half = window // 2
+            median = np.median(view(np.pad(y, half, mode='reflect', reflect_type='odd'), window), axis=1)
+            residual = y - median
+            wide = min(4 * window | 1, len(y) if len(y) % 2 else len(y) - 1)
+            local = 1.4826 * np.median(view(np.pad(np.abs(residual), wide // 2, mode='reflect'), wide), axis=1)
+            floor = 1.4826 * float(np.median(np.abs(np.diff(y, 2)))) / np.sqrt(6.0)
+            flagged = inside & (np.abs(residual) > float(threshold) * np.maximum(local, floor))
+        good = ~flagged
+        if good.sum() < 2 or not flagged.any():
+            return y.copy(), none
+        y_new = y.copy()
+        y_new[flagged] = np.interp(x[flagged], x[good], y[good])
+        return y_new, flagged
+
+    def _sp_build_despike(self, parent):
+        """Spike removal controls of the spectra window: on/off, Window (points) and Threshold. Applied
+        before the smoothing, to all the picked spectra; the replaced points are marked in red."""
+        if not hasattr(self, 'var_sp_ds_on'):                # kept when the window is closed and reopened
+            self.var_sp_ds_on = tk.BooleanVar(value=False)
+            self.var_sp_ds_window = tk.StringVar(value='11')
+            self.var_sp_ds_threshold = tk.StringVar(value='8')
+            self.var_sp_ds_from = tk.StringVar(value='')
+            self.var_sp_ds_to = tk.StringVar(value='')
+            self.var_sp_ds_whole = tk.BooleanVar(value=False)
+        for var, name in getattr(self, '_sp_traces', []):
+            var.trace_remove('write', name)
+        self._sp_traces = []
+        fd = tk.LabelFrame(parent, text="Spikes")
+        fd.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(0, 4))
+        tk.Checkbutton(fd, text="Remove spikes", variable=self.var_sp_ds_on,
+                       command=self._sp_apply_smoothing).pack(anchor='w')
+        row = tk.Frame(fd)
+        row.pack(anchor='w', fill=tk.X)
+        tk.Label(row, text="From / to (nm)", width=14, anchor='w').pack(side=tk.LEFT, padx=(4, 0))
+        tk.Entry(row, textvariable=self.var_sp_ds_from, width=5).pack(side=tk.LEFT)
+        tk.Entry(row, textvariable=self.var_sp_ds_to, width=5).pack(side=tk.LEFT, padx=(2, 0))
+        tk.Checkbutton(fd, text="Whole interval", variable=self.var_sp_ds_whole,
+                       command=self._sp_apply_smoothing).pack(anchor='w')
+        for label, var, lo, hi, step in (("Window (points)", self.var_sp_ds_window, 3, 51, 2),
+                                         ("Threshold", self.var_sp_ds_threshold, 2, 30, 0.5)):
+            row = tk.Frame(fd)
+            row.pack(anchor='w', fill=tk.X)
+            tk.Label(row, text=label, width=14, anchor='w').pack(side=tk.LEFT, padx=(4, 0))
+            tk.Spinbox(row, textvariable=var, from_=lo, to=hi, increment=step, width=5).pack(side=tk.LEFT)
+        # every edit of a field (typed, arrows, pasted) applies at once: no Enter needed
+        for var in (self.var_sp_ds_from, self.var_sp_ds_to, self.var_sp_ds_window, self.var_sp_ds_threshold):
+            self._sp_traces.append((var, var.trace_add('write', lambda *a: self._sp_apply_smoothing())))
+        self._sp_ds_info = tk.Label(fd, text="", fg='grey30', justify='left', wraplength=180)
+        self._sp_ds_info.pack(anchor='w', padx=4, pady=(0, 2))
+
+    def _sp_despike_settings(self):
+        """Keyword arguments of despike() if spike removal is on and the fields are valid, None if it is
+        off; ValueError, in words, for invalid fields (empty From/To = no limit)."""
+        if not hasattr(self, 'var_sp_ds_on') or not self.var_sp_ds_on.get():
+            return None
+
+        def number(var, kind=float):
+            text = var.get().strip().replace(',', '.')
+            return kind(float(text)) if text else None
+        try:
+            window = number(self.var_sp_ds_window, int)
+            threshold = number(self.var_sp_ds_threshold)
+            lo, hi = number(self.var_sp_ds_from), number(self.var_sp_ds_to)
+        except ValueError:
+            raise ValueError("Range, window and threshold must be numeric.")
+        whole = self.var_sp_ds_whole.get()
+        if whole and (lo is None or hi is None):
+            raise ValueError("Whole interval needs both From and To.")
+        if not whole and (window is None or window < 3 or threshold is None or threshold <= 0):
+            raise ValueError("Window at least 3 points, threshold above 0.")
+        if lo is not None and hi is not None and lo > hi:
+            lo, hi = hi, lo
+        return dict(window=window | 1 if window else 11, threshold=threshold or 8.0, lo=lo, hi=hi,
+                    whole_range=whole)
+
+    def _sp_process(self, k, despike, smoothing):
+        """y of a picked spectrum from its raw data: spikes removed (if asked), then smoothed. Stores the
+        flagged points in k['spikes'] and the description for the CSV header in k['smooth']."""
+        y, tags = k['y_raw'], []
+        k['spikes'] = None
+        if despike is not None:
+            y, flagged = self.despike(k['wl'], y, **despike)
+            k['spikes'] = flagged
+            where = ('%g-%g' % (despike['lo'], despike['hi']) if despike['lo'] is not None and despike['hi'] is not None
+                     else '%s-%s' % (despike['lo'] if despike['lo'] is not None else '', despike['hi'] if despike['hi'] is not None else '')
+                     if despike['lo'] is not None or despike['hi'] is not None else '')
+            if despike['whole_range']:
+                tags.append('DS%snm' % where)
+            else:
+                tags.append('DS%d/%g' % (despike['window'], despike['threshold']) + ('@%snm' % where if where else ''))
+        y, tag = self.smooth_spectrum(y, *smoothing)
+        k['y'] = y
+        k['smooth'] = ' '.join(tags + ([tag] if tag else []))
+
+    def _sp_smoothing_settings(self):
+        if not hasattr(self, 'var_sp_sm_amount'):
+            return 0.0, 'savgol', 2
+        return self.var_sp_sm_amount.get(), self.var_sp_sm_method.get(), self.var_sp_sm_poly.get()
+
+    def _sp_apply_smoothing(self):
+        """Apply the window's spike removal and smoothing to every picked spectrum (always from its raw
+        data)."""
+        amount, method, poly = self._sp_smoothing_settings()
+        try:
+            despike = self._sp_despike_settings()
+            ds_problem = None
+        except ValueError as e:
+            despike, ds_problem = None, str(e)
+        for k in self._chosen_spectra:
+            self._sp_process(k, despike, (amount, method, poly))
+            k['line'].set_ydata(k['y'])
+        if getattr(self, '_sp_ds_info', None) is not None and self._sp_ds_info.winfo_exists():
+            if ds_problem:
+                text = ds_problem
+            elif despike is None:
+                text = "Off"
+            elif not self._chosen_spectra:
+                text = "Applies to the spectra picked"
+            else:
+                text = "Points replaced: " + ", ".join(str(int(k['spikes'].sum())) for k in self._chosen_spectra)
+            self._sp_ds_info.config(text=text, fg='red3' if ds_problem else 'grey30')
+        if getattr(self, '_sp_sm_info', None) is not None and self._sp_sm_info.winfo_exists():
+            for b in self._sp_poly_buttons:
+                b.config(state='normal' if method == 'savgol' else 'disabled')
+            tags = sorted({t for k in self._chosen_spectra for t in k['smooth'].split() if t[:2] in ('SG', 'MA')})
+            if amount == 0 or (self._chosen_spectra and not tags):
+                text = "No smoothing"
+            elif tags:
+                text = "Window: " + ", ".join(t.split('/')[0][2:] for t in tags) + " points"
+            else:
+                text = "Applied to the spectra picked"
+            self._sp_sm_info.config(text=text)
+        if self._chosen_spectra:
+            self._sp_update_legend()
+
     def _sp_window_closed(self, event, w):
         """When the spectra window closes, the lines on the chromatogram disappear too."""
         if event.widget is not w:
@@ -1962,7 +2221,15 @@ class HPLCManager:
         if w is None:
             return
         visible_ones = [k['line'] for k in self._chosen_spectra if k.get('visible', True)]
-        if visible_ones:
+        for a in [a for a in w.ax.lines if a.get_gid() == 'spikes']:
+            a.remove()
+        xs, ys = [], []
+        for k in self._chosen_spectra:
+            if k.get('visible', True) and k.get('spikes') is not None and k['spikes'].any():
+                xs.extend(k['wl'][k['spikes']])
+                ys.extend(k['y_raw'][k['spikes']])
+        if xs:
+            w.ax.plot(xs, ys, ls='none', marker='x', ms=6, color='red', gid='spikes')
             w.ax.legend(handles=visible_ones, loc='upper right')
         elif w.ax.get_legend() is not None:
             w.ax.get_legend().remove()
@@ -2021,9 +2288,15 @@ class HPLCManager:
         color = colors[self._sp_color_n % len(colors)]
         self._sp_color_n += 1
         t = float(d['t'][k])
-        line, = w.ax.plot(d['wl'][idx], d['S'][k][idx], lw=1, color=color, label='%.3f min' % t)
-        chosen = {'dataset': self.var_sp_set.get(), 't': t, 'wl': d['wl'][idx].copy(), 'y': d['S'][k][idx].copy(),
-                  'color': color, 'visible': True, 'line': line}
+        raw = d['S'][k][idx].copy()
+        chosen = {'dataset': self.var_sp_set.get(), 't': t, 'wl': d['wl'][idx].copy(), 'y_raw': raw,
+                  'color': color, 'visible': True}
+        try:
+            despike = self._sp_despike_settings()
+        except ValueError:
+            despike = None
+        self._sp_process(chosen, despike, self._sp_smoothing_settings())
+        chosen['line'], = w.ax.plot(chosen['wl'], chosen['y'], lw=1, color=color, label='%.3f min' % t)
         self._chosen_spectra.append(chosen)
         self._sp_list_row(w, chosen)
         self._sp_update_legend()
@@ -2117,13 +2390,15 @@ class HPLCManager:
 
     def spectra_table(self):
         """DataFrame of the picked and selected (ticked) spectra in the spectra window:
-        wavelength + one column per spectrum, headed with dataset and time."""
+        wavelength + one column per spectrum, headed with dataset, time and smoothing (if any)."""
         chosen = [k for k in self._chosen_spectra if k.get('visible', True)]
         if not chosen:
             return pd.DataFrame()
         columns = []
         for k in chosen:
             name = '%s t=%.3f min' % (k['dataset'], k['t'])
+            if k.get('smooth'):
+                name += ' ' + k['smooth']
             columns.append(pd.Series(k['y'], index=pd.Index(k['wl'], name='Wavelength (nm)'), name=name))
         return pd.concat(columns, axis=1).sort_index()
 

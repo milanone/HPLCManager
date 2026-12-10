@@ -63,6 +63,24 @@ figures (`_copy_figure`). Time-wavelength map: `_sp_map`.
 The wavelength range (panel fields `var_sp_w0` / `var_sp_w1`, empty = no limit; `_sp_wl_slice()`) is applied when a
 spectrum is picked, so `_chosen_spectra` and the CSV hold only that range (older picks keep theirs), and to the map;
 not to *Export Full DAD Data*. Tests: `tests/test_spectra_range.py` (no window).
+Spectrum smoothing, ported from LabSpectrumManager's Smoothing panel (same filters and slider law, plain numpy):
+`_sp_build_smoothing()` puts Amount slider / method / poly in the spectra window (`var_sp_sm_amount`,
+`var_sp_sm_method`, `var_sp_sm_poly`, kept when the window is reopened); `smoothing_window()` (window always odd, so
+the number shown is the one used), `smooth_boxcar()`, `savgol()`, `smooth_spectrum()` -> (y, tag). Each picked
+spectrum keeps `y_raw` and the tag in `smooth`; `y` (plot and CSV) is recomputed from `y_raw` by
+`_sp_apply_smoothing()` on every change. A strong moving average lowers and widens bands (window 31 on a band of
+sigma 15 points: -32%); Savitzky-Golay keeps the height within 2%. Tests: `tests/test_spectrum_smoothing.py`.
+Spike removal (`despike()`, box built by `_sp_build_despike()`, settings `_sp_despike_settings()`, applied before the
+smoothing by `_sp_process()`; flags in `k['spikes']`, red crosses with `gid='spikes'` redrawn by `_sp_update_legend()`;
+the fields apply on every edit through `trace_add`, removed when the window is rebuilt). Modelled on
+LabSpectrumManager's Despike (Hampel filter, From/To, Whole interval, linear interpolation) with one change: the
+noise is the median |residual from the running median| over a window 4x wider, not the MAD of the data, because on
+the steep flank of a DAD band the MAD is the slope and spikes there were missed (synthetic test; on the LTS sample
+LabSpectrumManager's filter flagged only 484 nm). Checked on the LTS sample (6 spectra, 11 points, threshold 8): it
+flags the deuterium-line artefacts at 482-486 and 652-658 nm and nothing else over 350-700 nm; over the whole range
+it also flags points at 200-210 nm (steep absorption edge, noisy) and, in the 4 min spectrum, real band structure at
+244-282 nm. No detector tried (3 variants) told those apart from spikes, hence the From/To interval. Tests:
+`tests/test_spectrum_despike.py`.
 
 **Plot.** The trace legend is fixed at `upper right` (with `best` matplotlib recomputes it on every redraw and it
 jumps when the cursor line passes over it); the cursor readout sits right under it, anchored to the same edge.
@@ -85,6 +103,10 @@ prefilled from the metadata; the cell path only from the newer `LCDIAG.REG` (`re
 `D.07.39` / `A.05.09` in the same files are module firmware.
 The year beside it (`CHEMSTATION_YEARS`: A.10.02 2003, LTS 01.11 2022) was chosen by Francesco; no official document read
 gives either date (the LTS 01.11 release notes only carry the date of their latest edition).
+
+**Column in the metadata** is labelled `Column (ChemStation)` / `Col. size (ChemStation)`: it is what ChemStation
+registered (RFID column tag or column table), which can be stale. In the LTS sample it says C18 while Francesco had
+mounted a C30 (03/12/2026); he chose to keep only the clearer label, no override field.
 
 **Instrument data.** `read_diagnostics()` (LCDIAG.REG) and `read_acqres()` (ACQRES.REG) read the `.REG`
 registers; `read_folder_metadata()` adds Report00.CSV, RUN.LOG and the column/modules to the metadata (shown

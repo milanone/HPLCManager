@@ -140,8 +140,8 @@ class TestRealSample(unittest.TestCase):
 
     def test_metadata(self):
         m = self.app.read_folder_metadata(SAMPLE)
-        self.assertEqual(m['Column'], 'ODS Hypersil')
-        self.assertEqual(m['Column size'], '100 x 2.1 mm, 5 um')
+        self.assertEqual(m['Column (ChemStation)'], 'ODS Hypersil')
+        self.assertEqual(m['Col. size (ChemStation)'], '100 x 2.1 mm, 5 um')
         self.assertRegex(m['1100 Diode Array Detector'], r'^G1315B, S/N DE\d{8}, FW A\.05\.09$')
 
 
@@ -176,7 +176,7 @@ class TestApplication(unittest.TestCase):
         self.assertEqual(len(d['modules']), 4)
         # the metadata of the extracted trace show the column
         n = list(self.app.chromatograms)[0]
-        self.assertEqual(self.app.chromatograms[n]['info']['Column'], 'ODS Hypersil')
+        self.assertEqual(self.app.chromatograms[n]['info']['Column (ChemStation)'], 'ODS Hypersil')
 
     def test_curves_window(self):
         w = self.app.open_instrument_curves()

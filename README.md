@@ -26,7 +26,18 @@ bandwidth and an optional reference (every row has its own); all are extracted i
 zooms/pans; Shift+click works even with the checkbox off) to see the spectrum at that time. A dashed line
 marks each picked time. The wavelength range of the spectra is chosen beforehand in the panel (*Spectrum
 range*, from / to; empty = the whole acquired range): it applies to the spectra picked afterwards, to their CSV
-export and to the time-wavelength map. In the spectra window a list on the right lets you untick a spectrum to hide it
+export and to the time-wavelength map. The *Smoothing* box in the spectra window works as in
+LabSpectrumManager: the *Amount* slider goes from no smoothing to a window of about 10% of the points (logarithmic
+scale), with a repeated moving average or a Savitzky-Golay filter of order 2, 3 or 4 (which keeps band heights
+better); the window in use is shown below. It applies at once to all the picked spectra and to those picked
+afterwards; the raw data are kept, so moving the slider back to 0 brings them back, and the CSV column headers say
+what was used (e.g. `SG11/2`, `MA5`). Above it, the *Spikes* box removes spikes before the smoothing (*Remove
+spikes*): a point is replaced by a straight line between its good neighbours when it is farther from the running
+median of *Window* points than *Threshold* times the local noise; *From / to* limits the search to an interval, and
+*Whole interval* replaces every point of it (the way to cut out a known artefact, such as the deuterium lines of the
+lamp at 486 and 656 nm). The replaced points are marked with red crosses at their original value. A lower threshold
+replaces more points, and a narrow true band can be taken for a spike: the search is best limited to where the
+spikes are. In the spectra window a list on the right lets you untick a spectrum to hide it
 (its dashed line and the CSV export follow) or remove it with the cross. A time-wavelength map is also
 available.
 
@@ -40,7 +51,8 @@ are given too. Flow and injected volume come from the folder; the cell path too 
 typed otherwise). Epsilon must refer to the wavelength and bandwidth of the trace and to the mobile phase:
 the result is an estimate, not a substitute for a calibration with a standard.
 
-**Instrument data.** The metadata panel shows the sample, method, ChemStation revision, column (description, size, particle
+**Instrument data.** The metadata panel shows the sample, method, ChemStation revision, column (as registered in ChemStation by its
+column tag or column table: it is not necessarily the column mounted, if the registration was not updated) (description, size, particle
 size) and the instrument modules, read from `ACQRES.REG`. *Instrument curves* plots what the instrument
 recorded during the run, from `LCDIAG.REG`: pressure, solvent composition (gradient), flow and column
 temperature, on a common time axis.
