@@ -42,7 +42,8 @@ spikes are. In the spectra window a list on the right lets you untick a spectrum
 available.
 
 **Peaks.** Detection and integration with a table (RT, height, area, area %); red triangles mark the peaks
-ChemStation reported, for comparison. Also Smoothing (Savitzky-Golay), Trim, Normalize.
+ChemStation reported, for comparison. The top of the panel names the trace the table belongs to and its
+wavelength, bandwidth and reference. Also Smoothing (Savitzky-Golay), Trim, Normalize.
 
 **Concentration from the molar absorption coefficient.** Select one or more peaks in the table, enter
 epsilon (L/mol/cm) and, optionally, the molar mass: the amount is *n = flow x area / (epsilon x cell

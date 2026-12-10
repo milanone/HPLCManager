@@ -73,5 +73,24 @@ class TestQuantify(unittest.TestCase):
         self.assertEqual(t.loc[0, 'Cell path (mm)'], 10.0)
 
 
+class TestSignalDescription(unittest.TestCase):
+    """The wavelength line of the Peaks panel."""
+
+    def test_chemstation_signals(self):
+        d = hplc.HPLCManager.signal_description
+        self.assertEqual(d({'Signal': 'DAD1B, Sig=475,16  Ref=700,100'}),
+                         '475 nm (bandwidth 16 nm), reference 700 nm (bandwidth 100 nm)')
+        self.assertEqual(d({'Signal': 'DAD E, Sig=520,4 Ref=off'}), '520 nm (bandwidth 4 nm), no reference')
+
+    def test_extracted_and_unknown(self):
+        d = hplc.HPLCManager.signal_description
+        self.assertEqual(d({}, {'ds': 'x', 'l': 474, 'b': 4, 'ref': None, 'rb': 100}),
+                         '474 nm (bandwidth 4 nm), no reference')
+        self.assertEqual(d({'Signal': 'Extracted Sig=474,4 ref 600,50'}),
+                         '474 nm (bandwidth 4 nm), reference 600 nm (bandwidth 50 nm)')
+        self.assertEqual(d({'Signal': 'Extracted Sig=474,4 no ref'}), '474 nm (bandwidth 4 nm), no reference')
+        self.assertEqual(d({'Source': 'trace.csv'}), '-')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1260,26 +1260,30 @@ class HPLCManager:
         if not HAS_SCIPY:
             tk.Label(f, text="scipy not installed: peak detection not available.").pack()
             return
+        # which trace the table belongs to, and at which wavelength it was recorded or extracted
+        self._pk_trace_label = tk.Label(f, text="Select one trace in the list.", justify='left', anchor='w',
+                                        font=('Segoe UI', 9, 'bold'), wraplength=360)
+        self._pk_trace_label.grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 4))
         self.var_prom = tk.StringVar(value='5')
         self.var_tmin = tk.StringVar(value='')
         self.var_tmax = tk.StringVar(value='')
         for r, (txt, var) in enumerate((("Min prominence (mAU):", self.var_prom),
                                         ("From (min):", self.var_tmin), ("To (min):", self.var_tmax))):
-            tk.Label(f, text=txt).grid(row=r, column=0, sticky='w')
-            tk.Entry(f, textvariable=var, width=8).grid(row=r, column=1, padx=4)
-        tk.Button(f, text="Detect & integrate", command=self._pk_apply).grid(row=3, column=0, columnspan=2, pady=3)
-        tk.Button(f, text="Clear peaks", command=self._pk_clear).grid(row=3, column=2)
+            tk.Label(f, text=txt).grid(row=r + 1, column=0, sticky='w')
+            tk.Entry(f, textvariable=var, width=8).grid(row=r + 1, column=1, padx=4)
+        tk.Button(f, text="Detect & integrate", command=self._pk_apply).grid(row=4, column=0, columnspan=2, pady=3)
+        tk.Button(f, text="Clear peaks", command=self._pk_clear).grid(row=4, column=2)
         cols = ('n', 'rt', 'h', 'area', 'pct', 'conc')
         self.tab_peaks = ttk.Treeview(f, columns=cols, show='headings', height=12)
         for c, t, w in (('n', '#', 28), ('rt', 'RT (min)', 60), ('h', 'Height', 55),
                         ('area', 'Area (mAU*s)', 85), ('pct', 'Area %', 52), ('conc', 'c (\u00b5M)', 70)):
             self.tab_peaks.heading(c, text=t)
             self.tab_peaks.column(c, width=w, anchor='e')
-        self.tab_peaks.grid(row=4, column=0, columnspan=3, sticky='ew', pady=3)
-        tk.Button(f, text="Copy table", command=self._pk_copy).grid(row=5, column=0, sticky='w')
-        tk.Button(f, text="Export CSV", command=self.export_peaks).grid(row=5, column=1, columnspan=2, sticky='w')
+        self.tab_peaks.grid(row=5, column=0, columnspan=3, sticky='ew', pady=3)
+        tk.Button(f, text="Copy table", command=self._pk_copy).grid(row=6, column=0, sticky='w')
+        tk.Button(f, text="Export CSV", command=self.export_peaks).grid(row=6, column=1, columnspan=2, sticky='w')
         tk.Label(f, text="Baseline: straight line between the peak bases.\nRed triangles: ChemStation peaks.",
-                 justify='left', fg='grey30').grid(row=6, column=0, columnspan=3, sticky='w')
+                 justify='left', fg='grey30').grid(row=7, column=0, columnspan=3, sticky='w')
         self.tab_peaks.bind('<<TreeviewSelect>>', self._pk_show_quant)
         self._build_quant_panel(f)
         self._pk_trace = None
@@ -1290,7 +1294,7 @@ class HPLCManager:
     def _build_quant_panel(self, f):
         """Fields of the concentration calculation, below the peak table."""
         q = tk.LabelFrame(f, text="Concentration (Beer-Lambert)")
-        q.grid(row=7, column=0, columnspan=3, sticky='ew', pady=(6, 2))
+        q.grid(row=8, column=0, columnspan=3, sticky='ew', pady=(6, 2))
         if not hasattr(self, 'var_q_eps'):
             self.var_q_eps = tk.StringVar()       # kept when the panel is reopened
             self.var_q_mw = tk.StringVar()
@@ -1435,6 +1439,8 @@ class HPLCManager:
             if cell:
                 self.var_q_path.set(cell)
         self._pk_trace = n
+        self._pk_trace_label.config(text="Trace: %s\nWavelength: %s" % (
+            n, self.signal_description(info, self.chromatograms[n].get('estr'))))
         self.tab_peaks.delete(*self.tab_peaks.get_children())
         for p in self.chromatograms[n]['peaks']:
             self.tab_peaks.insert('', tk.END, iid=str(p['n']), values=(
@@ -1749,6 +1755,28 @@ class HPLCManager:
         self._marker_artists.append(self.ax.annotate(
             '%.2f' % t, (t, 1.0), xycoords=('data', 'axes fraction'), xytext=(2, -3),
             textcoords='offset points', rotation=90, va='top', ha='left', fontsize=8, color=col, gid='marker'))
+
+    @staticmethod
+    def signal_description(info, estr=None):
+        """Wavelength of a trace in words: from the extraction parameters `estr` if the trace was extracted
+        here, else from its 'Signal' (ChemStation 'Sig=290,16  Ref=700,100' or 'Ref=off'; derived traces
+        keep the 'Signal' of their source). '-' if neither says it (e.g. a trace from a CSV)."""
+        def band(l, b):
+            return '%g nm (bandwidth %g nm)' % (l, b)
+        if estr:
+            ref = ('reference %s' % band(estr['ref'], estr['rb'])) if estr.get('ref') is not None else 'no reference'
+            return '%s, %s' % (band(estr['l'], estr['b']), ref)
+        signal = str(info.get('Signal', ''))
+        m = re.search(r'Sig=\s*([\d.]+)\s*,\s*([\d.]+)', signal, re.I)
+        if not m:
+            return '-'
+        text = band(float(m.group(1)), float(m.group(2)))
+        r = re.search(r'ref[= ]\s*([\d.]+)\s*,\s*([\d.]+)', signal, re.I)
+        if r:
+            return text + ', reference ' + band(float(r.group(1)), float(r.group(2)))
+        if re.search(r'ref=\s*off|no ref', signal, re.I):
+            return text + ', no reference'
+        return text
 
     @staticmethod
     def _extraction_label(l, b, ref, rb):

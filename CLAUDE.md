@@ -89,7 +89,9 @@ jumps when the cursor line passes over it); the cursor readout sits right under 
 Savitzky-Golay copy (scipy's `left_bases` can reach the start of the chromatogram), linear baseline, area in
 mAU*s. Close to ChemStation for isolated peaks (main peak 101%), 50-90% for overlapping/small ones: its
 integrator is not replicated. Also Smoothing, Trim, Normalize (each derived trace is a new entry and sets
-`self._dirty`).
+`self._dirty`). The first line of the panel (`_pk_trace_label`, set by `_pk_fill`) names the trace and its wavelength
+from `signal_description()`: `estr` for traces extracted here, else the `Sig=.. Ref=..` of `info['Signal']` (derived
+traces keep it), '-' for a CSV trace. Tests in `tests/test_quantify.py`.
 
 **Concentration** (`quantify`, static: Beer-Lambert integrated over the peak, flow x area / (eps x path)): fields
 under the peak table (`_build_quant_panel`), applied to the peaks selected in that table (`_pk_quantify`); the
