@@ -68,6 +68,23 @@ class TestReadStandards(unittest.TestCase):
         self.assertEqual([s['name'] for s in standards], ['A'])
         self.assertEqual(skipped, ['notes.txt'])
 
+    def test_subfolders_give_the_class_and_77K_is_left_out(self):
+        for sub in ('carotenoids', os.path.join('carotenoids', '77 K'), 'tocopherols', 'phenolic acids'):
+            os.makedirs(os.path.join(self.dir, sub))
+        self.write(os.path.join('carotenoids', 'lut.txt'), 'Wavelength (nm)\tLutein\n400\t1\n402\t2\n')
+        self.write(os.path.join('carotenoids', '77 K', 'lut77.txt'), 'Wavelength (nm)\tLutein 77K\n400\t1\n402\t2\n')
+        self.write(os.path.join('tocopherols', 'toc.txt'), 'Wavelength (nm)\talpha-Tocopherol\n290\t1\n292\t2\n')
+        self.write('own.txt', 'Wavelength (nm)\tOwn\n400\t1\n402\t2\n')
+        standards, skipped = H.load_library(self.dir)
+        self.assertEqual([(s['name'], s['class']) for s in standards],
+                         [('alpha-Tocopherol', 'tocopherols'), ('Lutein', 'carotenoids'), ('Own', '')])
+        self.assertEqual(standards[1]['file'], os.path.join('carotenoids', 'lut.txt'))
+        self.assertEqual(skipped, [])
+        self.assertEqual(H.library_classes(standards), {'': 1, 'carotenoids': 1, 'tocopherols': 1})
+        wl = np.arange(400.0, 450.0)
+        std = dict(standards[1], wl=wl, y=band(wl, 425))
+        m = H.match_spectrum(wl, band(wl, 425), [std], max_shift=0)
+        self.assertEqual(m[0]['class'], 'carotenoids')
 
 
 class TestMatch(unittest.TestCase):

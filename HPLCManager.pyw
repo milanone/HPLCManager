@@ -2509,24 +2509,44 @@ class HPLCManager:
             out.append((name, a[:, 0].copy(), a[:, j].copy()))
         return out
 
+    # Subfolders never read: PhotochemCAD's 77 K spectra have sharper bands than anything measured at
+    # room temperature in an HPLC eluent, so they would only add wrong candidates.
+    LIB_SKIP_FOLDERS = ('77 K',)
+
     @classmethod
     def load_library(cls, folder):
-        """All the standards of the .txt / .csv files in `folder` (not its subfolders), sorted by name;
-        files that are not tables are skipped. Returns (standards, skipped file names)."""
+        """All the standards of the .txt / .csv files in `folder` and its subfolders (except
+        LIB_SKIP_FOLDERS), sorted by name; files that are not tables are skipped. The class of a standard
+        is the first subfolder under `folder` ('' for the files directly in it), so the library is
+        organised by compound class just by its folders. Returns (standards, skipped relative paths)."""
         standards, skipped = [], []
-        for fn in sorted(os.listdir(folder)):
-            if os.path.splitext(fn)[1].lower() not in ('.txt', '.csv'):
-                continue
-            try:
-                found = cls.read_standard_file(os.path.join(folder, fn))
-            except OSError:
-                found = []
-            if found:
-                standards += [{'name': n, 'wl': w, 'y': y, 'file': fn} for n, w, y in found]
-            else:
-                skipped.append(fn)
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = sorted(d for d in dirs if d not in cls.LIB_SKIP_FOLDERS)
+            rel_dir = os.path.relpath(root, folder)
+            klass = '' if rel_dir == '.' else rel_dir.split(os.sep)[0]
+            for fn in sorted(files):
+                if os.path.splitext(fn)[1].lower() not in ('.txt', '.csv'):
+                    continue
+                rel = fn if rel_dir == '.' else os.path.join(rel_dir, fn)
+                try:
+                    found = cls.read_standard_file(os.path.join(root, fn))
+                except OSError:
+                    found = []
+                if found:
+                    standards += [{'name': n, 'wl': w, 'y': y, 'file': rel, 'class': klass}
+                                  for n, w, y in found]
+                else:
+                    skipped.append(rel)
         standards.sort(key=lambda s: s['name'].lower())
         return standards, skipped
+
+    @staticmethod
+    def library_classes(standards):
+        """{class: number of standards}, in alphabetical order ('' = files directly in the folder)."""
+        counts = {}
+        for s in standards:
+            counts[s.get('class', '')] = counts.get(s.get('class', ''), 0) + 1
+        return dict(sorted(counts.items()))
 
     @classmethod
     def match_spectrum(cls, wl, y, standards, max_shift=5.0, step=1.0):
@@ -2555,7 +2575,8 @@ class HPLCManager:
                 continue
             r, sh, ok, ys = best
             scale, offset = np.polyfit(ys[ok], y[ok], 1)       # standard drawn over the spectrum
-            out.append({'name': s['name'], 'match': 100.0 * max(r, 0.0) ** 2, 'shift': sh, 'n': int(ok.sum()),
+            out.append({'name': s['name'], 'class': s.get('class', ''),
+                        'match': 100.0 * max(r, 0.0) ** 2, 'shift': sh, 'n': int(ok.sum()),
                         'scale': float(scale), 'offset': float(offset), 'r': r})
         out.sort(key=lambda m: -m['match'])
         return out
@@ -2608,6 +2629,9 @@ class HPLCManager:
             text = "No library: choose the folder of the standards."
         else:
             text = "%d standards in %s" % (len(self._library), os.path.basename(self._library_folder))
+            classes = self.library_classes(self._library)
+            if any(classes):
+                text += "".join("\n  %s: %d" % (c or "(main folder)", n) for c, n in classes.items())
         info.config(text=text + extra)
 
     def _set_library(self, folder, quiet=False):
@@ -2645,7 +2669,7 @@ class HPLCManager:
 
     def _lib_candidates(self, wl, y, max_shift):
         """The LIB_TOP_N best standards for a spectrum, as stored in item['library']."""
-        return [{'name': m['name'], 'match': m['match'], 'shift': m['shift'], 'scale': m['scale'],
+        return [{'name': m['name'], 'class': m['class'], 'match': m['match'], 'shift': m['shift'], 'scale': m['scale'],
                  'offset': m['offset'], 'max_shift': max_shift}
                 for m in self.match_spectrum(wl, y, self._library, max_shift)[:self.LIB_TOP_N]]
 
@@ -2734,9 +2758,9 @@ class HPLCManager:
                 w.items.column(c, width=wd, anchor=an, stretch=False)
             w.items.pack(anchor='w')
             tk.Label(left, text="Candidates (select one to assign it)", font=bold).pack(anchor='w', pady=(8, 0))
-            w.cands = ttk.Treeview(left, columns=('rank', 'name', 'match', 'shift'), show='headings',
+            w.cands = ttk.Treeview(left, columns=('rank', 'name', 'class', 'match', 'shift'), show='headings',
                                    height=self.LIB_TOP_N, selectmode='browse')
-            for c, t, wd, an in (('rank', '#', 30, 'e'), ('name', 'Standard', 280, 'w'),
+            for c, t, wd, an in (('rank', '#', 30, 'e'), ('name', 'Standard', 250, 'w'), ('class', 'Class', 110, 'w'),
                                  ('match', 'Match %', 62, 'e'), ('shift', 'Shift (nm)', 70, 'e')):
                 w.cands.heading(c, text=t)
                 w.cands.column(c, width=wd, anchor=an, stretch=False)
@@ -2822,7 +2846,7 @@ class HPLCManager:
         lib = it.get('library') or []
         for r, m in enumerate(lib):
             at_limit = m['max_shift'] and abs(m['shift']) >= abs(m['max_shift'])
-            w.cands.insert('', 'end', iid=str(r), values=(r + 1, m['name'], '%.1f' % m['match'],
+            w.cands.insert('', 'end', iid=str(r), values=(r + 1, m['name'], m.get('class', ''), '%.1f' % m['match'],
                                                           ('%+g' % m['shift']) + ('!' if at_limit else '')))
         a = self.lib_assigned(it)
         if a is not None:

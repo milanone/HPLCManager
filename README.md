@@ -63,7 +63,11 @@ standard spectra (*Library folder...*, remembered in `~/.hplcmanager.json`; with
 such as PhotochemCAD are not ours to redistribute): every `.txt` or `.csv` table in it, with
 the wavelength in the first column and one spectrum per further column, separated by tab, `;`, `,` or spaces, after
 an optional header line that names the spectra (the PhotochemCAD text files read as they are, and so does the CSV of
-*Export picked spectra*, so a standard run on this instrument can join the library). With *Compare with the
+*Export picked spectra*, so a standard run on this instrument can join the library). Subfolders are read too, and
+the first subfolder is the class of the standard, shown in the matches window and counted in the *Library* box: the
+library is organised by compound class just by putting each class in its folder (e.g. `carotenoids`, `tocopherols`,
+`phenolic acids`). Folders named `77 K` are skipped (low-temperature spectra, with sharper bands than any HPLC
+eluent gives). With *Compare with the
 library* ticked, every visible picked spectrum is compared with every standard over the wavelengths they share (at
 least 20 points; the *Spectrum range* limits them, e.g. 350-600 nm for carotenoids, so that the UV bands of other
 compounds stay out): match = 100 x r² (%), r being the correlation coefficient, so 100% is the same shape whatever
@@ -72,7 +76,7 @@ position depends on the solvent and the standards are seldom in the eluent. The 
 over each spectrum, scaled. The comparison follows every change of the spectra (range, smoothing, despike).
 
 **Library matches window.** Ticking *Compare with the library* (or *Matches...*) opens it: the compared spectra with
-the standard assigned to each and its match %; the ten best candidates of the selected spectrum with match % and
+the standard assigned to each and its match %; the ten best candidates of the selected spectrum with class, match % and
 shift (`!` = at the limit, the best may lie beyond); the spectrum with the selected candidate drawn over it; a short
 report of the settings (how the spectrum was taken, range, max shift, library, deuterium correction). Selecting a
 candidate assigns it (marked *manual*; rank 1 returns to the automatic choice); a choice made by hand is kept when

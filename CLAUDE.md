@@ -82,11 +82,22 @@ which cuts every picked spectrum again from the cube row `k['i']` (stored at pic
 a text that is not a valid range leaves the spectra and shows the reason in red under the fields.
 Spectral library (Francesco, 2026-12-10): folder `spectral library/` in the project, **gitignored** (third-party
 data, not to be published; the Drive mirror copies it), the default when `APP_CONFIG` has no `library`
-(`LIB_DEFAULT_FOLDER`, `_lib_init`). It holds all 121 PhotochemCAD carotenoid absorption spectra (downloaded
+(`LIB_DEFAULT_FOLDER`, `_lib_init`). **Organised by class** (Francesco, 2026-12-11): `load_library` walks the
+subfolders, the first subfolder under the library folder is the standard's `class` ('' = file directly in it), carried
+into the candidates (`match_spectrum`, `_lib_candidates`) and shown as the *Class* column of the matches window and as
+counts per class in the Library box (`library_classes`); folders named in `LIB_SKIP_FOLDERS` (`77 K`) are skipped at
+any depth. Subfolders now: `carotenoids/`, `tocopherols/`, `phenolic acids/` (empty). `carotenoids/` holds all 121
+PhotochemCAD carotenoid absorption spectra (downloaded
 2026-12-10 from `photochemcad.com/downloads/databases/carotenoids/<ID>/<ID>.absorption.txt`, one request every 4 s,
-names `<ID>_<slug>.txt`): 94 at room temperature in the folder, 27 at 77 K in the `77 K` subfolder, which is not
-read (sharper bands; `load_library` is not recursive). Normalised to 1, 0.5 nm step, ending at 700 nm. Plus two
-spectra measured on the LTS DAD (2026-12-10, from a 2024 lutein standard run on the C30, same gradient as the egg
+names `<ID>_<slug>.txt`): 94 at room temperature, 27 at 77 K in `carotenoids/77 K`, not read (sharper bands);
+normalised to 1, 0.5 nm step, ending at 700 nm.
+`tocopherols/F16_dl-alpha-tocopherol-ethanol.txt`: PhotochemCAD F16 (Common Compounds, Biomolecules; ethanol, Agilent
+8453, 200-350 nm step 1 nm, downloaded 2026-12-11), normalised to 1 at its 292 nm band (epsilon 2990 there). Checked
+2026-12-11: PhotochemCAD has no other tocopherol or tocotrienol and no phenolic acid (lists of Biomolecules,
+Flavonoids, Aromatic hydrocarbons, Heterocycles read), and the NIST WebBook has no UV spectrum of ferulic, caffeic,
+gallic acid or alpha/gamma-tocopherol: the other spectra have to come from standards run on the LTS DAD or another
+source Francesco chooses. Plus two
+spectra measured on the LTS DAD, in `carotenoids/` (2026-12-10, from a 2024 lutein standard run on the C30, same gradient as the egg
 runs): `LTS_lutein-std_C30.txt` (main peak 15.49 min, maxima 444/472, = PhotochemCAD Lutein (HPLC) 100.0) and
 `LTS_lutein-std-minor-peak_C30.txt` (17.62 min, ~5% of the main peak, 450/476, zeaxanthin (MeOH-MTBE) 99.9): apex
 minus the line between the spectra 0.15 min before and after, D2 corrected, 220-700 nm, normalised to 1 at the
