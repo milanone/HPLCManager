@@ -69,5 +69,47 @@ class TestDespike(unittest.TestCase):
         np.testing.assert_array_equal(k['y'], self.spiky)
 
 
+class TestDeuteriumLines(unittest.TestCase):
+    """The LTS baseline: +2 mAU at 482-486 nm, +8 mAU at 652-658 nm, a -1.4 mAU dip at 660-668 nm."""
+    wl = np.arange(190.0, 802.0, 2.0)
+
+    def setUp(self):
+        self.base = 0.002 * (self.wl - 190)
+        art = np.zeros_like(self.wl)
+        for w, v in ((482, 0.9), (484, 2.1), (486, 1.2), (652, 3.7), (654, 8.5), (656, 4.9), (658, 4.2)):
+            art[self.wl == w] = v
+        art[(self.wl >= 660) & (self.wl <= 668)] = -1.4
+        self.y = self.base + art
+
+    def test_zones_replaced_dip_kept(self):
+        y, flagged = H.correct_deuterium(self.wl, self.y)
+        self.assertEqual(list(self.wl[flagged]), [480.0, 482.0, 484.0, 486.0, 488.0, 490.0,
+                                                  650.0, 652.0, 654.0, 656.0, 658.0, 660.0])
+        self.assertLess(np.max(np.abs(y - self.base)[self.wl < 650]), 1e-9)
+        # 650-660: a straight line from 648 nm to 662 nm, already in the dip, so it ends a little low
+        self.assertLess(np.max(np.abs(y - self.base)[(self.wl >= 650) & (self.wl <= 660)]), 1.4)
+        np.testing.assert_array_equal(y[self.wl > 660], self.y[self.wl > 660])     # the rest of the dip is left
+
+    def test_zone_at_the_end_of_the_range_is_left(self):
+        wl = np.arange(200.0, 602.0, 2.0)        # A.10 range: 656 line outside, 486 inside
+        _, flagged = H.correct_deuterium(wl, np.zeros_like(wl))
+        self.assertEqual((flagged.sum(), wl[flagged].min(), wl[flagged].max()), (6, 480.0, 490.0))
+        wl = np.arange(200.0, 656.0, 2.0)        # range ending inside the 650-660 zone: no extrapolation
+        _, flagged = H.correct_deuterium(wl, np.zeros_like(wl))
+        self.assertFalse(flagged[wl >= 650].any())
+
+    def test_chain_tag_and_off(self):
+        app = H.__new__(H)
+        k = {'wl': self.wl, 'y_raw': self.y}
+        app._sp_process(k, None, (0.0, 'savgol', 2), True)
+        self.assertEqual(k['smooth'], 'D2')
+        self.assertEqual(int(k['spikes'].sum()), 12)
+        app._sp_process(k, dict(window=11, threshold=8.0, lo=600, hi=700, whole_range=False), (0.0, 'savgol', 2), True)
+        self.assertTrue(k['smooth'].startswith('D2 DS11/8'))
+        app._sp_process(k, None, (0.0, 'savgol', 2), False)
+        self.assertIsNone(k['spikes'])
+        np.testing.assert_array_equal(k['y'], self.y)
+
+
 if __name__ == '__main__':
     unittest.main()

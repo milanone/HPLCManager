@@ -137,6 +137,16 @@ class HPLCManager:
     # between 0 and 1 nm, ~0.45), not read from the header.
     UV_SCALE = 2000.0
     UV_OFFSET_NM = 0.45
+    # Emission lines of the DAD deuterium lamp (D-beta, D-alpha). The detector does not cancel them
+    # exactly, so DAD spectra show small artefacts there (seen at 482-486 and 652-658 nm in the LTS
+    # sample): they are marked in the spectra window.
+    DEUTERIUM_LINES_NM = (486.0, 656.1)
+    # Intervals replaced by "Correct deuterium lines" (on by default) in the picked spectra. In the LTS
+    # sample's baseline the 486 line is ~2 mAU at 482-486 nm and the 656 line ~8 mAU at 652-658 nm,
+    # followed by a -1.4 mAU dip at 660-668 nm that is left alone (Francesco chose 650-660, 2026-12-10):
+    # a wider interval would flatten real bands there, such as the chlorophyll maximum near 660-665 nm.
+    # The A.10 sample (G1315B) shows nothing at 486 nm.
+    DEUTERIUM_ZONES_NM = ((480.0, 490.0), (650.0, 660.0))
     # Version 131 files: no shift. The best value found by comparing with the .ch signals of one run
     # changes from signal to signal (-0.55 to +0.6 nm) around zero, so there is no ground for one.
 
@@ -263,6 +273,8 @@ class HPLCManager:
         m = tk.Menu(self.menu_bar, tearoff=0)
         m.add_command(label="Hide Selected", command=self.hide_selected)
         m.add_command(label="Show Selected", command=self.show_selected)
+        m.add_command(label="Hide Others", command=self.hide_others)
+        m.add_command(label="Show All", command=self.show_all)
         m.add_separator()
         m.add_checkbutton(label="Show ChemStation peaks", variable=self.var_cs_peaks,
                           command=self.refresh_view)
@@ -292,7 +304,8 @@ class HPLCManager:
         fb = tk.Frame(p)
         fb.pack(fill=tk.X, padx=4, pady=2)
         for txt, cmd in (("Remove", self.remove_selected), ("Clear", self.clear_all),
-                         ("Hide", self.hide_selected), ("Show", self.show_selected)):
+                         ("Hide", self.hide_selected), ("Show", self.show_selected),
+                         ("Hide others", self.hide_others)):
             tk.Button(fb, text=txt, command=cmd).pack(side=tk.LEFT, padx=1)
         tk.Button(p, text="Open ChemStation folder (.D)...",
                   command=self.load_folder_dialog).pack(fill=tk.X, padx=4, pady=2)
@@ -325,6 +338,8 @@ class HPLCManager:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="Hide", command=self.hide_selected)
         menu.add_command(label="Show", command=self.show_selected)
+        menu.add_command(label="Hide others", command=self.hide_others)
+        menu.add_command(label="Show all", command=self.show_all)
         menu.add_command(label="Remove", command=self.remove_selected)
         menu.tk_popup(event.x_root, event.y_root)
 
@@ -1045,7 +1060,12 @@ class HPLCManager:
                 m = (df.index >= p['start']) & (df.index <= p['end'])
                 x = df.index[m]
                 base = np.interp(x, [p['start'], p['end']], [p['y_start'], p['y_end']])
-                self.ax.fill_between(x, base, df['mAU'][m], color=col, alpha=0.3, lw=0)
+                if 'fit' in p:      # deconvolution component: its own curve above the group's baseline
+                    top = base + self.peak_component(x, p['fit'])
+                    self.ax.fill_between(x, base, top, color=col, alpha=0.25, lw=0)
+                    self.ax.plot(x, top, color=col, lw=0.7, ls='--')
+                else:
+                    self.ax.fill_between(x, base, df['mAU'][m], color=col, alpha=0.3, lw=0)
                 self.ax.annotate('%.2f' % p['rt'], (p['rt'], p['y_apex']), xytext=(0, 4),
                                  textcoords='offset points', ha='center', fontsize=8, color=col)
             if self.var_cs_peaks.get():
@@ -1213,6 +1233,21 @@ class HPLCManager:
             self.chromatograms[n]['hidden'] = False
         self.refresh_view()
 
+    def hide_others(self):
+        """Only the selected traces stay on the plot (shown if they were hidden); all the others are hidden.
+        With nothing selected nothing changes, so that one click cannot empty the plot."""
+        sel = set(self._selected())
+        if not sel:
+            return
+        for n, c in self.chromatograms.items():
+            c['hidden'] = n not in sel
+        self.refresh_view()
+
+    def show_all(self):
+        for c in self.chromatograms.values():
+            c['hidden'] = False
+        self.refresh_view()
+
     def export_csv(self):
         if not self.chromatograms:
             return
@@ -1273,28 +1308,200 @@ class HPLCManager:
             tk.Entry(f, textvariable=var, width=8).grid(row=r + 1, column=1, padx=4)
         tk.Button(f, text="Detect & integrate", command=self._pk_apply).grid(row=4, column=0, columnspan=2, pady=3)
         tk.Button(f, text="Clear peaks", command=self._pk_clear).grid(row=4, column=2)
-        cols = ('n', 'rt', 'h', 'area', 'pct', 'conc')
+        cols = ('n', 'rt', 'h', 'area', 'pct', 'conc', 'ident')
         self.tab_peaks = ttk.Treeview(f, columns=cols, show='headings', height=12)
-        for c, t, w in (('n', '#', 28), ('rt', 'RT (min)', 60), ('h', 'Height', 55),
-                        ('area', 'Area (mAU*s)', 85), ('pct', 'Area %', 52), ('conc', 'c (\u00b5M)', 70)):
+        # widths add up to the panel's (about 360 px): the Library cell shows the start of the best match,
+        # the label under the buttons gives the three best in full for the selected peak
+        for c, t, w in (('n', '#', 26), ('rt', 'RT', 48), ('h', 'Height', 44),
+                        ('area', 'Area (mAU*s)', 74), ('pct', 'Area %', 44), ('conc', 'c (\u00b5M)', 44),
+                        ('ident', 'Library', 80)):
             self.tab_peaks.heading(c, text=t)
-            self.tab_peaks.column(c, width=w, anchor='e')
+            self.tab_peaks.column(c, width=w, minwidth=20, stretch=False, anchor='w' if c == 'ident' else 'e')
         self.tab_peaks.grid(row=5, column=0, columnspan=3, sticky='ew', pady=3)
-        tk.Button(f, text="Copy table", command=self._pk_copy).grid(row=6, column=0, sticky='w')
-        tk.Button(f, text="Export CSV", command=self.export_peaks).grid(row=6, column=1, columnspan=2, sticky='w')
-        tk.Label(f, text="Baseline: straight line between the peak bases.\nRed triangles: ChemStation peaks.",
-                 justify='left', fg='grey30').grid(row=7, column=0, columnspan=3, sticky='w')
+        fb = tk.Frame(f)
+        fb.grid(row=6, column=0, columnspan=3, sticky='w')
+        tk.Button(fb, text="Copy table", command=self._pk_copy).pack(side=tk.LEFT)
+        tk.Button(fb, text="Export CSV", command=self.export_peaks).pack(side=tk.LEFT, padx=4)
+        tk.Button(fb, text="Identify peaks", command=self._pk_identify).pack(side=tk.LEFT)
+        tk.Label(f, text="Baseline: straight line between the peak bases.\n* = component of a deconvolution."
+                         "\nRed triangles: ChemStation peaks.\nDouble click: library candidates of the peak.",
+                 justify='left', fg='grey30').grid(row=10, column=0, columnspan=3, sticky='w')
         self.tab_peaks.bind('<<TreeviewSelect>>', self._pk_show_quant)
+        self.tab_peaks.bind('<Double-1>', self._pk_open_matches)
+        self._build_deconvolution_panel(f)
         self._build_quant_panel(f)
         self._pk_trace = None
         sel = self._selected()
         if len(sel) == 1:
             self._pk_fill(sel[0])
 
+    def _build_deconvolution_panel(self, f):
+        """Fields of the deconvolution of a group of overlapping peaks, below the peak table."""
+        d = tk.LabelFrame(f, text="Deconvolution (overlapping peaks)")
+        d.grid(row=8, column=0, columnspan=3, sticky='ew', pady=(6, 2))
+        if not hasattr(self, 'var_dc_t0'):
+            self.var_dc_t0, self.var_dc_t1 = tk.StringVar(), tk.StringVar()     # kept when the panel is reopened
+            self.var_dc_n = tk.StringVar()
+            self.var_dc_shape = tk.StringVar(value=self.DECONV_SHAPES[0][0])
+        tk.Label(d, text="Group from / to (min):").grid(row=0, column=0, sticky='w')
+        tk.Entry(d, textvariable=self.var_dc_t0, width=8).grid(row=0, column=1, padx=2)
+        tk.Entry(d, textvariable=self.var_dc_t1, width=8).grid(row=0, column=2, padx=2)
+        tk.Label(d, text="Peaks (empty = maxima):").grid(row=1, column=0, sticky='w')
+        tk.Spinbox(d, textvariable=self.var_dc_n, from_=1, to=12, width=6).grid(row=1, column=1, padx=2, sticky='w')
+        tk.Label(d, text="Shape:").grid(row=2, column=0, sticky='w')
+        ttk.Combobox(d, textvariable=self.var_dc_shape, values=[s[0] for s in self.DECONV_SHAPES],
+                     state='readonly', width=14).grid(row=2, column=1, columnspan=2, padx=2, sticky='w')
+        tk.Button(d, text="Deconvolve", command=self._pk_deconvolve).grid(row=3, column=0, columnspan=3, pady=3)
+        self.lbl_deconv = tk.Label(d, text="From and To just outside the group, where the trace is back on\n"
+                                           "its baseline: the baseline is the straight line between them.",
+                                   justify='left', fg='grey30', wraplength=360)
+        self.lbl_deconv.grid(row=4, column=0, columnspan=3, sticky='w')
+
+    # shapes of the deconvolution: label in the panel, key stored with the peak
+    DECONV_SHAPES = (("EMG (tailing)", 'emg'), ("Gaussian", 'gauss'))
+
+    @staticmethod
+    def peak_component(t, fit):
+        """Curve (mAU, above the baseline) of one deconvolution component at times `t` (min).
+        'emg' = exponentially modified Gaussian (a Gaussian convolved with an exponential tail, the usual
+        shape of a chromatographic peak); 'gauss' = Gaussian. `fit['area']` is in mAU*min."""
+        from scipy.stats import exponnorm, norm
+        t = np.asarray(t, dtype=float)
+        if fit['shape'] == 'emg':
+            return fit['area'] * exponnorm.pdf(t, fit['tau'] / fit['sigma'], loc=fit['mu'], scale=fit['sigma'])
+        return fit['area'] * norm.pdf(t, loc=fit['mu'], scale=fit['sigma'])
+
+    @classmethod
+    def deconvolve(cls, t, y, t0, t1, n_peaks=None, shape='emg'):
+        """Split a group of overlapping peaks between t0 and t1 (min) into `n_peaks` components.
+
+        Baseline: the straight line between the mean of the first three and of the last three points of
+        the interval (so t0 and t1 must fall where the trace is back on its baseline). Components: EMG
+        with one tail time tau shared by all (the tail comes from the column and the cell, the same for
+        neighbouring peaks; a free tau per peak makes the fit ambiguous) or Gaussians; each has its own
+        area, centre and width. Starting centres: the maxima of the smoothed group (also the count when
+        n_peaks is None); each further component starts where the residual of the previous fit is
+        largest, which is how a shoulder is picked up. Least squares (scipy).
+        Returns {'peaks': [peak dicts like _pk_apply's, plus 'fit'], 'maxima', 'rms', 'r2', 'tau'};
+        ValueError, in words, if the interval or the count cannot be used."""
+        from scipy.optimize import least_squares
+        t, y = np.asarray(t, dtype=float), np.asarray(y, dtype=float)
+        if t1 < t0:
+            t0, t1 = t1, t0
+        m = (t >= t0) & (t <= t1)
+        tt, yy = t[m], y[m]
+        if len(tt) < 15:
+            raise ValueError("The interval %g-%g min holds %d points: at least 15 are needed." % (t0, t1, len(tt)))
+        dt = float(np.median(np.diff(tt)))
+        span = float(tt[-1] - tt[0])
+        y0, y1 = float(yy[:3].mean()), float(yy[-3:].mean())
+        base = y0 + (y1 - y0) * (tt - tt[0]) / span
+        yb = yy - base
+        ys = savgol_filter(yb, 9, 2)
+        noise = 1.4826 * float(np.median(np.abs(np.diff(yb, 2)))) / np.sqrt(6.0)
+        idx, _ = find_peaks(ys, prominence=max(5 * noise, 0.01 * float(ys.max())))
+        if len(idx) == 0:
+            raise ValueError("No peak above the baseline between %g and %g min." % (t0, t1))
+        n = int(n_peaks) if n_peaks else len(idx)
+        if n < 1 or n > 12:
+            raise ValueError("The number of peaks must be between 1 and 12.")
+        if len(tt) < 4 * n + 2:
+            raise ValueError("Too few points for %d peaks in this interval." % n)
+
+        def model(p, k, x=tt):
+            out = np.zeros_like(x)
+            for i in range(k):
+                fit = {'shape': shape, 'area': p[3 * i], 'mu': p[3 * i + 1], 'sigma': p[3 * i + 2],
+                       'tau': p[-1] if shape == 'emg' else None}
+                out += cls.peak_component(x, fit)
+            return out
+
+        def fit(centers):
+            k = len(centers)
+            s0 = min(span / (4 * k), 0.05)
+            p0, lo, hi = [], [], []
+            for c in centers:
+                h = max(float(np.interp(c, tt, ys)), 1e-6)
+                p0 += [h * s0 * np.sqrt(2 * np.pi), c, s0]
+                lo += [0.0, tt[0], dt]
+                hi += [np.inf, tt[-1], span / 2]
+            if shape == 'emg':
+                p0 += [s0]
+                lo += [dt * 0.05]
+                hi += [span]
+            r = least_squares(lambda p: model(p, k) - yb, p0, bounds=(lo, hi), x_scale='jac')
+            return r.x
+
+        order = idx[np.argsort(ys[idx])[::-1]]
+        centers = sorted(float(c) for c in tt[order[:n]])
+        p = fit(centers)
+        while len(centers) < n:
+            res = savgol_filter(yb - model(p, len(centers)), 9, 2)
+            centers = sorted([float(p[3 * i + 1]) for i in range(len(centers))] + [float(tt[int(np.argmax(res))])])
+            p = fit(centers)
+        resid = yb - model(p, n)
+        fine = np.linspace(tt[0], tt[-1], 20 * len(tt))
+        peaks = []
+        for i in range(n):
+            f = {'shape': shape, 'area': float(p[3 * i]), 'mu': float(p[3 * i + 1]), 'sigma': float(p[3 * i + 2]),
+                 'tau': float(p[-1]) if shape == 'emg' else None, 't0': float(tt[0]), 't1': float(tt[-1]),
+                 'y0': y0, 'y1': y1}
+            comp = cls.peak_component(fine, f)
+            k = int(np.argmax(comp))
+            rt = float(fine[k])
+            b_rt = y0 + (y1 - y0) * (rt - tt[0]) / span
+            peaks.append({'rt': rt, 'height': float(comp[k]), 'area': f['area'] * 60.0,   # mAU*min -> mAU*s
+                          'start': float(tt[0]), 'end': float(tt[-1]), 'y_start': y0, 'y_end': y1,
+                          'y_apex': b_rt + float(comp[k]), 'fit': f})
+        peaks.sort(key=lambda q: q['rt'])
+        ss = float(np.sum((yb - yb.mean()) ** 2)) or 1.0
+        return {'peaks': peaks, 'maxima': len(idx), 'rms': float(np.sqrt(np.mean(resid ** 2))),
+                'r2': 1.0 - float(np.sum(resid ** 2)) / ss, 'tau': float(p[-1]) if shape == 'emg' else None}
+
+    def _pk_deconvolve(self):
+        """Deconvolve the group typed in the panel on the selected trace: its components replace the
+        peaks of the table that fall in the interval; the other peaks stay."""
+        n = self._single_selection("Deconvolution")
+        if n is None:
+            return
+        try:
+            t0 = float(self.var_dc_t0.get().replace(',', '.'))
+            t1 = float(self.var_dc_t1.get().replace(',', '.'))
+            count = self.var_dc_n.get().strip()
+            count = int(float(count)) if count else None
+        except ValueError:
+            messagebox.showerror("Deconvolution", "Enter the interval (from / to, in min) and, if wanted, "
+                                 "the number of peaks.")
+            return
+        shape = dict(self.DECONV_SHAPES).get(self.var_dc_shape.get(), 'emg')
+        c = self.chromatograms[n]
+        df = c['df']
+        try:
+            r = self.deconvolve(df.index.to_numpy(), df['mAU'].to_numpy(), t0, t1, count, shape)
+        except ValueError as e:
+            messagebox.showerror("Deconvolution", str(e))
+            return
+        lo, hi = min(t0, t1), max(t0, t1)
+        peaks = [p for p in c['peaks'] if not lo <= p['rt'] <= hi] + r['peaks']
+        peaks.sort(key=lambda p: p['rt'])
+        tot = sum(p['area'] for p in peaks) or 1.0
+        for k, p in enumerate(peaks, 1):
+            p['n'] = k
+            p['pct'] = 100.0 * p['area'] / tot
+        c['peaks'] = peaks
+        self._pk_fill(n)
+        self._redraw()
+        text = "%d components (%d maxima in the group), %s; residual rms %.3g mAU, R² %.5f." % (
+            len(r['peaks']), r['maxima'], self.var_dc_shape.get(), r['rms'], r['r2'])
+        if r['tau'] is not None:
+            text += "\nTail time (shared): %.3g min." % r['tau']
+        text += "\nGroup area %.4g mAU*s." % sum(p['area'] for p in r['peaks'])
+        self.lbl_deconv.config(text=text, fg='black')
+
     def _build_quant_panel(self, f):
         """Fields of the concentration calculation, below the peak table."""
         q = tk.LabelFrame(f, text="Concentration (Beer-Lambert)")
-        q.grid(row=8, column=0, columnspan=3, sticky='ew', pady=(6, 2))
+        q.grid(row=9, column=0, columnspan=3, sticky='ew', pady=(6, 2))
         if not hasattr(self, 'var_q_eps'):
             self.var_q_eps = tk.StringVar()       # kept when the panel is reopened
             self.var_q_mw = tk.StringVar()
@@ -1444,8 +1651,16 @@ class HPLCManager:
         self.tab_peaks.delete(*self.tab_peaks.get_children())
         for p in self.chromatograms[n]['peaks']:
             self.tab_peaks.insert('', tk.END, iid=str(p['n']), values=(
-                p['n'], '%.3f' % p['rt'], '%.2f' % p['height'], '%.2f' % p['area'], '%.2f' % p['pct'],
-                '%.4g' % p['quant']['conc_uM'] if 'quant' in p else ''))
+                '%d*' % p['n'] if 'fit' in p else p['n'], '%.3f' % p['rt'], '%.2f' % p['height'], '%.2f' % p['area'], '%.2f' % p['pct'],
+                '%.4g' % p['quant']['conc_uM'] if 'quant' in p else '', self._ident_cell(p)))
+
+    @classmethod
+    def _ident_cell(cls, p):
+        """Library column of the peak table: assigned standard (best or chosen by hand), '-' if none."""
+        if 'library' not in p:
+            return ''
+        m = cls.lib_assigned(p)
+        return '-' if m is None else m['name']
 
     def _pk_clear(self):
         n = self._single_selection("Peaks")
@@ -1455,7 +1670,7 @@ class HPLCManager:
             self._redraw()
 
     def _pk_copy(self):
-        rows = ['#\tRT (min)\tHeight\tArea (mAU*s)\tArea %\tc (\u00b5M)']
+        rows = ['#\tRT (min)\tHeight\tArea (mAU*s)\tArea %\tc (\u00b5M)\tLibrary']
         rows += ['\t'.join(str(v) for v in self.tab_peaks.item(i, 'values'))
                   for i in self.tab_peaks.get_children()]
         self.root.clipboard_clear()
@@ -1543,28 +1758,31 @@ class HPLCManager:
 
     # ------------------------------------------------------------------ tool: DAD spectra
     def _initial_extraction(self, base, folder, channels):
-        """After opening a .D with spectra: extract one trace (wavelength of the first
-        recorded signal, 4 nm band, reference off) and open the control panel."""
-        lam = 254.0
+        """After opening a .D with spectra: extract one trace (wavelength and reference of the first
+        recorded signal, 4 nm band) and open the control panel. The reference is the one ChemStation
+        used for that signal, as a starting point to adjust by hand (Francesco looks for the flattest
+        result; no automatic search, 2026-12-10); a signal with Ref=off gives none."""
+        lam, ref, rb = 254.0, None, None
         for c in channels[:1]:
             try:
-                sig = self.read_ch(os.path.join(folder, c))[2].get('Signal', '')
-                m = re.search(r'Sig=\s*([\d.]+)', sig)
-                if m:
-                    lam = float(m.group(1))
+                p = self.signal_parameters(self.read_ch(os.path.join(folder, c))[2])
+                if p is not None:
+                    lam, ref, rb = p['l'], p['ref'], p['rb']
             except Exception:
                 pass
         self.var_sp_set = tk.StringVar(value=base)
-        self._sp_initial_values(lam)
+        self._sp_initial_values(lam, ref, rb)
         self.open_spectra()
         self._sp_extract()
 
-    def _sp_initial_values(self, lam):
+    def _sp_initial_values(self, lam, ref=None, rb=None):
+        """Panel fields for a newly opened run: reference ticked if one is given (else unticked, with
+        360 / 100 nm in the fields)."""
         self.var_sp_l = tk.StringVar(value='%g' % lam)
         self.var_sp_b = tk.StringVar(value='4')
-        self.var_sp_rl = tk.StringVar(value='360')
-        self.var_sp_rb = tk.StringVar(value='100')
-        self.var_sp_use_ref = tk.BooleanVar(value=False)     # reference off by default
+        self.var_sp_rl = tk.StringVar(value='%g' % (360.0 if ref is None else ref))
+        self.var_sp_rb = tk.StringVar(value='%g' % (100.0 if rb is None else rb))
+        self.var_sp_use_ref = tk.BooleanVar(value=ref is not None)
         self.var_sp_t = tk.StringVar(value='4.35')
         self.var_sp_w0 = tk.StringVar(value='')     # range of the picked spectra (nm): empty = all
         self.var_sp_w1 = tk.StringVar(value='')
@@ -1579,6 +1797,7 @@ class HPLCManager:
         if not hasattr(self, 'var_sp_l'):
             self.var_sp_set = tk.StringVar(value=names[0])
             self._sp_initial_values(254.0)
+            self._sp_load_selected()
         if self.var_sp_set.get() not in self.spectra:
             self.var_sp_set.set(names[0])
         cb = ttk.Combobox(f, textvariable=self.var_sp_set, values=names, state='readonly', width=18)
@@ -1613,7 +1832,8 @@ class HPLCManager:
         tk.Label(f, text="Spectrum range (nm)").grid(row=8, column=0, sticky='w')
         tk.Entry(f, textvariable=self.var_sp_w0, width=7).grid(row=8, column=1)
         tk.Entry(f, textvariable=self.var_sp_w1, width=7).grid(row=8, column=2)
-        tk.Label(f, text="From / to; empty = whole acquired range (%g-%g nm).\nApplies to the spectra picked next and to the map."
+        tk.Label(f, text="From / to; empty = whole acquired range (%g-%g nm).\nApplies to the picked spectra (also in their "
+                         "window)\nand to the map."
                          % (d['wl'][0], d['wl'][-1]), justify='left', fg='grey30').grid(
             row=9, column=0, columnspan=3, sticky='w')
         tk.Checkbutton(f, text="Click on plot shows the spectrum\n(Shift+click works even if unticked)", justify="left",
@@ -1731,12 +1951,25 @@ class HPLCManager:
         if len(sel) == 1 and getattr(self, 'tab_peaks', None) is not None and self.tab_peaks.winfo_exists() \
                 and sel[0] != self._pk_trace:
             self._pk_fill(sel[0])
+        self._sp_load_selected()
+
+    def _sp_load_selected(self):
+        """Put the wavelength, bandwidth and reference of the trace selected in the list into the
+        Detector signal fields, as the starting point to adjust by hand: from `estr` for a trace extracted
+        here (its dataset too), else from the 'Sig=.. Ref=..' of its 'Signal' (recorded .ch channels and
+        the traces derived from them). A trace without a reference unticks it and leaves the reference
+        fields as they are."""
+        sel = self._selected()
         if len(sel) != 1 or not hasattr(self, 'var_sp_l'):
             return
-        e = self.chromatograms[sel[0]].get('estr')
-        if not e or e['ds'] not in self.spectra:
-            return
-        self.var_sp_set.set(e['ds'])
+        c = self.chromatograms[sel[0]]
+        e = c.get('estr')
+        if e and e['ds'] in self.spectra:
+            self.var_sp_set.set(e['ds'])
+        else:
+            e = self.signal_parameters(c['info'])
+            if e is None:
+                return
         self.var_sp_l.set('%g' % e['l'])
         self.var_sp_b.set('%g' % e['b'])
         self.var_sp_use_ref.set(e['ref'] is not None)
@@ -1745,8 +1978,21 @@ class HPLCManager:
             self.var_sp_rb.set('%g' % e['rb'])
         try:
             self._sp_ref_state()
-        except tk.TclError:           # panel not (or no longer) built
+        except (tk.TclError, AttributeError):    # panel not (or no longer) built
             pass
+
+    @staticmethod
+    def signal_parameters(info):
+        """Wavelength, bandwidth and reference written in a trace's 'Signal' (ChemStation
+        'Sig=290,16  Ref=700,100', 'Ref=off', or 'Extracted Sig=280,4 ref 360,100' / 'no ref'), as
+        {'l', 'b', 'ref', 'rb'} with ref = rb = None when there is no reference; None if there is no Sig."""
+        signal = str(info.get('Signal', ''))
+        m = re.search(r'Sig=\s*([\d.]+)\s*,\s*([\d.]+)', signal, re.I)
+        if not m:
+            return None
+        r = re.search(r'ref[= ]\s*([\d.]+)\s*,\s*([\d.]+)', signal, re.I)
+        return {'l': float(m.group(1)), 'b': float(m.group(2)),
+                'ref': float(r.group(1)) if r else None, 'rb': float(r.group(2)) if r else None}
 
     def _draw_marker(self, t, col):
         """Dashed line + time label on the chromatogram (without redrawing the rest,
@@ -1948,7 +2194,7 @@ class HPLCManager:
             return self._spec_win
         w = tk.Toplevel(self.root)
         w.title("DAD spectra")
-        w.geometry("920x500")
+        w.geometry("1000x780")       # tall enough for the boxes of the right column
         # list on the right (fixed width, scrollable), plot on the left
         w.f_picked = tk.Frame(w, width=200)
         w.f_picked.pack(side=tk.RIGHT, fill=tk.Y)
@@ -1958,6 +2204,8 @@ class HPLCManager:
         tk.Button(w.f_picked, text="Clear all", command=self._sp_clear).pack(side=tk.BOTTOM, pady=6)
         self._sp_build_smoothing(w.f_picked)
         self._sp_build_despike(w.f_picked)
+        self._sp_build_range(w.f_picked)
+        self._sp_build_library(w.f_picked)
         cv = tk.Canvas(w.f_picked, highlightthickness=0)
         sb = ttk.Scrollbar(w.f_picked, orient='vertical', command=cv.yview)
         cv.configure(yscrollcommand=sb.set)
@@ -2112,6 +2360,24 @@ class HPLCManager:
         y_new[flagged] = np.interp(x[flagged], x[good], y[good])
         return y_new, flagged
 
+    @classmethod
+    def correct_deuterium(cls, x, y):
+        """Deuterium lamp artefacts removed: every point of each DEUTERIUM_ZONES_NM interval replaced by
+        the straight line between the nearest points outside it. An interval is corrected only if the
+        spectrum has points on both sides of it (no extrapolation at the ends of the range).
+        Returns (y_new, flagged mask)."""
+        x = np.asarray(x, dtype=float)
+        y_new = np.asarray(y, dtype=float).copy()
+        flagged = np.zeros(len(y_new), dtype=bool)
+        for lo, hi in cls.DEUTERIUM_ZONES_NM:
+            if len(x) and x.min() < lo and x.max() > hi:
+                y_new, f = cls.despike(x, y_new, lo=lo, hi=hi, whole_range=True)
+                flagged |= f
+        return y_new, flagged
+
+    def _sp_d2_on(self):
+        return self.var_sp_d2_on.get() if hasattr(self, 'var_sp_d2_on') else True
+
     def _sp_build_despike(self, parent):
         """Spike removal controls of the spectra window: on/off, Window (points) and Threshold. Applied
         before the smoothing, to all the picked spectra; the replaced points are marked in red."""
@@ -2122,11 +2388,15 @@ class HPLCManager:
             self.var_sp_ds_from = tk.StringVar(value='')
             self.var_sp_ds_to = tk.StringVar(value='')
             self.var_sp_ds_whole = tk.BooleanVar(value=False)
+        if not hasattr(self, 'var_sp_d2_on'):
+            self.var_sp_d2_on = tk.BooleanVar(value=True)
         for var, name in getattr(self, '_sp_traces', []):
             var.trace_remove('write', name)
         self._sp_traces = []
         fd = tk.LabelFrame(parent, text="Spikes")
         fd.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(0, 4))
+        tk.Checkbutton(fd, text="Correct deuterium lines", variable=self.var_sp_d2_on,
+                       command=self._sp_apply_smoothing).pack(anchor='w')
         tk.Checkbutton(fd, text="Remove spikes", variable=self.var_sp_ds_on,
                        command=self._sp_apply_smoothing).pack(anchor='w')
         row = tk.Frame(fd)
@@ -2147,6 +2417,577 @@ class HPLCManager:
             self._sp_traces.append((var, var.trace_add('write', lambda *a: self._sp_apply_smoothing())))
         self._sp_ds_info = tk.Label(fd, text="", fg='grey30', justify='left', wraplength=180)
         self._sp_ds_info.pack(anchor='w', padx=4, pady=(0, 2))
+
+    def _sp_build_range(self, parent):
+        """Spectrum range box of the spectra window: the same variables as the Detector signal panel's
+        'Spectrum range', so a value typed in either place shows in the other; every edit cuts all the
+        picked spectra again (`_sp_apply_range`)."""
+        if not hasattr(self, 'var_sp_w0'):
+            self.var_sp_w0, self.var_sp_w1 = tk.StringVar(value=''), tk.StringVar(value='')
+        fr = tk.LabelFrame(parent, text="Spectrum range (nm)")
+        fr.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(0, 4))
+        row = tk.Frame(fr)
+        row.pack(anchor='w', fill=tk.X)
+        tk.Label(row, text="From / to", width=14, anchor='w').pack(side=tk.LEFT, padx=(4, 0))
+        tk.Entry(row, textvariable=self.var_sp_w0, width=5).pack(side=tk.LEFT)
+        tk.Entry(row, textvariable=self.var_sp_w1, width=5).pack(side=tk.LEFT, padx=(2, 0))
+        self._sp_range_info = tk.Label(fr, text="Empty = whole acquired range", fg='grey30', justify='left',
+                                       wraplength=180)
+        self._sp_range_info.pack(anchor='w', padx=4, pady=(0, 2))
+        # registered in _sp_traces, so they are removed with the others when the window is rebuilt
+        for var in (self.var_sp_w0, self.var_sp_w1):
+            self._sp_traces.append((var, var.trace_add('write', lambda *a: self._sp_apply_range())))
+
+    # ------------------------------------------------------------------ spectral library
+    APP_CONFIG = os.path.join(os.path.expanduser('~'), '.hplcmanager.json')   # remembers the library folder
+    LIB_MIN_POINTS = 20         # fewer common wavelengths than this: the standard is not compared
+
+    @classmethod
+    def _app_config(cls):
+        try:
+            with open(cls.APP_CONFIG, encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    @classmethod
+    def _app_config_save(cls, **changes):
+        cfg = cls._app_config()
+        cfg.update(changes)
+        try:
+            with open(cls.APP_CONFIG, 'w', encoding='utf-8') as f:
+                json.dump(cfg, f)
+        except OSError:
+            pass
+
+    @staticmethod
+    def read_standard_file(path):
+        """Standards in a text table: a header line (or none), then wavelength (nm) and one column per
+        spectrum, separated by tab, ';', ',' or spaces (PhotochemCAD .txt, or the CSV of 'Export picked
+        spectra'). Names from the header cells after the first, else from the file name. Returns
+        [(name, wl, y)], wavelengths ascending; [] if the file holds no table of numbers."""
+        with open(path, 'rb') as f:
+            raw = f.read()
+        try:
+            text = raw.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            text = raw.decode('latin-1')
+        lines = [l for l in text.splitlines() if l.strip()]
+
+        def split(line):
+            for sep in ('\t', ';', ','):
+                if sep in line:
+                    return [c.strip() for c in line.split(sep)]
+            return line.split()
+
+        def numbers(cells):
+            try:
+                return [float(c) for c in cells]
+            except ValueError:
+                return None
+        header, rows = None, []
+        for line in lines:
+            cells = split(line)
+            vals = numbers(cells)
+            if vals is None:
+                if not rows:
+                    header = cells          # the last text line before the numbers
+                continue
+            if len(vals) >= 2:
+                rows.append(vals)
+        if not rows:
+            return []
+        width = min(len(r) for r in rows)
+        a = np.array([r[:width] for r in rows], dtype=float)
+        a = a[np.argsort(a[:, 0])]
+        stem = os.path.splitext(os.path.basename(path))[0]
+        out = []
+        for j in range(1, width):
+            name = header[j] if header is not None and j < len(header) and header[j] else stem
+            if width > 2 and name == stem:
+                name = '%s (%d)' % (stem, j)
+            out.append((name, a[:, 0].copy(), a[:, j].copy()))
+        return out
+
+    @classmethod
+    def load_library(cls, folder):
+        """All the standards of the .txt / .csv files in `folder` (not its subfolders), sorted by name;
+        files that are not tables are skipped. Returns (standards, skipped file names)."""
+        standards, skipped = [], []
+        for fn in sorted(os.listdir(folder)):
+            if os.path.splitext(fn)[1].lower() not in ('.txt', '.csv'):
+                continue
+            try:
+                found = cls.read_standard_file(os.path.join(folder, fn))
+            except OSError:
+                found = []
+            if found:
+                standards += [{'name': n, 'wl': w, 'y': y, 'file': fn} for n, w, y in found]
+            else:
+                skipped.append(fn)
+        standards.sort(key=lambda s: s['name'].lower())
+        return standards, skipped
+
+    @classmethod
+    def match_spectrum(cls, wl, y, standards, max_shift=5.0, step=1.0):
+        """Compare a spectrum with every standard over the wavelengths they share.
+
+        Score ('match', %) = 100 x r^2, with r the correlation coefficient between the spectrum and the
+        standard interpolated on its wavelengths: 100 = same shape; insensitive to a constant offset and to
+        the scale (concentration), not to a sloping baseline. The standard may be moved by up to
+        +/- max_shift nm in `step` nm steps (the band position depends on the solvent: an HPLC eluent is
+        not the standard's solvent); the best shift is reported. Returns dicts {name, match, shift, n,
+        scale, offset} from the best, without the standards that share fewer than LIB_MIN_POINTS points."""
+        wl, y = np.asarray(wl, dtype=float), np.asarray(y, dtype=float)
+        shifts = np.arange(-abs(max_shift), abs(max_shift) + step / 2, step) if max_shift else np.array([0.0])
+        out = []
+        for s in standards:
+            best = None
+            for sh in shifts:
+                ys = np.interp(wl, s['wl'] + sh, s['y'], left=np.nan, right=np.nan)
+                ok = np.isfinite(ys)
+                if ok.sum() < cls.LIB_MIN_POINTS or np.std(ys[ok]) == 0 or np.std(y[ok]) == 0:
+                    continue
+                r = float(np.corrcoef(y[ok], ys[ok])[0, 1])
+                if best is None or r > best[0] or (r == best[0] and abs(sh) < abs(best[1])):
+                    best = (r, float(sh), ok, ys)
+            if best is None:
+                continue
+            r, sh, ok, ys = best
+            scale, offset = np.polyfit(ys[ok], y[ok], 1)       # standard drawn over the spectrum
+            out.append({'name': s['name'], 'match': 100.0 * max(r, 0.0) ** 2, 'shift': sh, 'n': int(ok.sum()),
+                        'scale': float(scale), 'offset': float(offset), 'r': r})
+        out.sort(key=lambda m: -m['match'])
+        return out
+
+    def _sp_build_library(self, parent):
+        """Library box of the spectra window: folder, max shift, on/off. When on, every change of the
+        picked spectra compares them again (`_sp_identify`, called by `_sp_update_legend`)."""
+        self._lib_init()
+        fl = tk.LabelFrame(parent, text="Library (identification)")
+        fl.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(0, 4))
+        tk.Checkbutton(fl, text="Compare with the library", variable=self.var_lib_on,
+                       command=self._sp_library_toggled).pack(anchor='w')
+        row = tk.Frame(fl)
+        row.pack(anchor='w', fill=tk.X)
+        tk.Label(row, text="Max shift (nm)", width=14, anchor='w').pack(side=tk.LEFT, padx=(4, 0))
+        tk.Spinbox(row, textvariable=self.var_lib_shift, from_=0, to=30, increment=1, width=5).pack(side=tk.LEFT)
+        self._sp_traces.append((self.var_lib_shift, self.var_lib_shift.trace_add(
+            'write', lambda *a: self._sp_update_legend())))
+        fb = tk.Frame(fl)
+        fb.pack(anchor='w', padx=4, pady=2)
+        tk.Button(fb, text="Matches...", command=self._sp_open_matches).pack(side=tk.LEFT)
+        tk.Button(fb, text="Library folder...", command=self._choose_library).pack(side=tk.LEFT, padx=(4, 0))
+        self._lib_info = tk.Label(fl, text="", fg='grey30', justify='left', wraplength=180)
+        self._lib_info.pack(anchor='w', padx=4, pady=(0, 2))
+        self._lib_show_info()
+
+    LIB_DEFAULT_FOLDER = 'spectral library'
+
+    def _lib_init(self):
+        """Library state, once per session (spectra window and Peaks panel share it): the folder
+        remembered in APP_CONFIG is loaded if it still exists."""
+        if hasattr(self, 'var_lib_on'):
+            return
+        self.var_lib_on = tk.BooleanVar(value=False)
+        self.var_lib_shift = tk.StringVar(value='5')
+        self._library = []
+        self._library_folder = None
+        folder = self._app_config().get('library')
+        if not (folder and os.path.isdir(folder)):
+            # default: the folder beside the program (gitignored: the PhotochemCAD spectra are not ours to publish)
+            folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.LIB_DEFAULT_FOLDER)
+        if os.path.isdir(folder):
+            self._set_library(folder, quiet=True)
+
+    def _lib_show_info(self, extra=''):
+        info = getattr(self, '_lib_info', None)
+        if info is None or not info.winfo_exists():
+            return
+        if getattr(self, '_library_folder', None) is None:
+            text = "No library: choose the folder of the standards."
+        else:
+            text = "%d standards in %s" % (len(self._library), os.path.basename(self._library_folder))
+        info.config(text=text + extra)
+
+    def _set_library(self, folder, quiet=False):
+        try:
+            standards, skipped = self.load_library(folder)
+        except OSError as e:
+            if not quiet:
+                messagebox.showerror("Library", "Cannot read the folder:\n%s" % e)
+            return False
+        self._library, self._library_folder = standards, folder
+        self._lib_show_info(("\nNot tables: %s" % ", ".join(skipped)) if skipped else '')
+        return True
+
+    def _choose_library(self):
+        folder = filedialog.askdirectory(title="Folder of the standard spectra",
+                                         initialdir=self._library_folder or self.current_dir)
+        if not folder:
+            return
+        if self._set_library(folder):
+            self._app_config_save(library=folder)
+            if not self._library:
+                messagebox.showwarning("Library", "No table of spectra (.txt, .csv) in that folder.")
+            self.var_lib_on.set(bool(self._library))
+            self._sp_update_legend()
+            return True
+        return False
+
+    LIB_TOP_N = 10           # candidates kept per spectrum and listed in the matches window
+
+    def _lib_max_shift(self):
+        try:
+            return float(self.var_lib_shift.get().replace(',', '.'))
+        except ValueError:
+            raise ValueError("Max shift (Library box of the spectra window) must be a number.")
+
+    def _lib_candidates(self, wl, y, max_shift):
+        """The LIB_TOP_N best standards for a spectrum, as stored in item['library']."""
+        return [{'name': m['name'], 'match': m['match'], 'shift': m['shift'], 'scale': m['scale'],
+                 'offset': m['offset'], 'max_shift': max_shift}
+                for m in self.match_spectrum(wl, y, self._library, max_shift)[:self.LIB_TOP_N]]
+
+    @staticmethod
+    def lib_assigned(item):
+        """The standard assigned to a peak or picked spectrum: the one chosen by hand
+        (item['library_choice'], kept while it stays among the candidates), else the best; None if none."""
+        lib = item.get('library')
+        if not lib:
+            return None
+        return next((m for m in lib if m['name'] == item.get('library_choice')), lib[0])
+
+    def _lib_curve(self, wl, m):
+        """Standard `m` (a candidate) on wavelengths `wl`, shifted and scaled as found."""
+        s = next((s for s in self._library if s['name'] == m['name']), None)
+        if s is None:
+            return None
+        ys = np.interp(wl, s['wl'] + m['shift'], s['y'], left=np.nan, right=np.nan)
+        return m['scale'] * ys + m['offset']
+
+    def _sp_identify(self, w):
+        """Compare the visible picked spectra with the library; the assigned standard is drawn dashed over
+        each one (gid 'libmatch', in the spectrum's colour, scaled and shifted as found). The candidates are
+        in the matches window (`open_library_matches`), which is refreshed."""
+        for a in [a for a in w.ax.lines if a.get_gid() == 'libmatch']:
+            a.remove()
+        on = getattr(self, 'var_lib_on', None) is not None and self.var_lib_on.get()
+        shown = [k for k in self._chosen_spectra if k.get('visible', True)]
+        if not on or not self._library or not shown:
+            return
+        try:
+            max_shift = self._lib_max_shift()
+        except ValueError as e:
+            self._lib_show_info("\n" + str(e))
+            return
+        for k in shown:
+            k['library'] = self._lib_candidates(k['wl'], k['y'], max_shift)
+            m = self.lib_assigned(k)
+            if m is not None:
+                w.ax.plot(k['wl'], self._lib_curve(k['wl'], m), ls='--', lw=1.0, color=k['color'], alpha=0.8,
+                          gid='libmatch', label='_libmatch')
+        if getattr(self, '_lib_source', None) == 'spectra':
+            self._lib_refresh()
+
+    def _sp_open_matches(self):
+        if not self.var_lib_on.get():
+            self.var_lib_on.set(True)
+        self._sp_library_toggled()
+
+    def _sp_library_toggled(self):
+        self._sp_update_legend()
+        if self.var_lib_on.get() and self._library:
+            self.open_library_matches('spectra')
+
+    # ---------------------------------------------------------------- matches window
+
+    def _lib_items(self):
+        """(label, item, wl, y) for the rows of the matches window: the identified peaks of the trace,
+        or the visible picked spectra."""
+        if getattr(self, '_lib_source', None) == 'peaks':
+            c = self.chromatograms.get(self._lib_trace)
+            return [] if c is None else [("Peak %d  %.3f min" % (p['n'], p['rt']), p) + tuple(p['lib_spectrum'])
+                                         for p in c['peaks'] if 'library' in p and 'lib_spectrum' in p]
+        return [("%.3f min" % k['t'], k, k['wl'], k['y']) for k in self._chosen_spectra
+                if k.get('visible', True) and 'library' in k]
+
+    def open_library_matches(self, source, trace=None, focus=None):
+        """Window of the library candidates: compared spectra (top), the LIB_TOP_N candidates of the selected
+        one with match % and shift (selecting one assigns it), the spectrum with the selected candidate
+        drawn over it, and a short report of the settings. source 'peaks' (with the trace) or 'spectra'."""
+        self._lib_source, self._lib_trace = source, trace
+        w = getattr(self, '_lib_win', None)
+        if w is None or not w.winfo_exists():
+            w = self._lib_win = tk.Toplevel(self.root)
+            w.geometry("1100x600")
+            w.protocol("WM_DELETE_WINDOW", self._lib_close)
+            left = tk.Frame(w)
+            left.pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=6)
+            bold = ('Segoe UI', 9, 'bold')
+            tk.Label(left, text="Compared spectra", font=bold).pack(anchor='w')
+            w.items = ttk.Treeview(left, columns=('item', 'assigned', 'match'), show='headings', height=8,
+                                   selectmode='browse')
+            for c, t, wd, an in (('item', 'Spectrum', 130, 'w'), ('assigned', 'Assigned', 250, 'w'),
+                                 ('match', 'Match %', 62, 'e')):
+                w.items.heading(c, text=t)
+                w.items.column(c, width=wd, anchor=an, stretch=False)
+            w.items.pack(anchor='w')
+            tk.Label(left, text="Candidates (select one to assign it)", font=bold).pack(anchor='w', pady=(8, 0))
+            w.cands = ttk.Treeview(left, columns=('rank', 'name', 'match', 'shift'), show='headings',
+                                   height=self.LIB_TOP_N, selectmode='browse')
+            for c, t, wd, an in (('rank', '#', 30, 'e'), ('name', 'Standard', 280, 'w'),
+                                 ('match', 'Match %', 62, 'e'), ('shift', 'Shift (nm)', 70, 'e')):
+                w.cands.heading(c, text=t)
+                w.cands.column(c, width=wd, anchor=an, stretch=False)
+            w.cands.pack(anchor='w')
+            w.report = tk.Label(left, text="", justify='left', anchor='w', font=('Consolas', 9), fg='grey20')
+            w.report.pack(anchor='w', pady=(8, 0))
+            right = tk.Frame(w)
+            right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            w.fig = Figure()
+            w.ax = w.fig.add_subplot(111)
+            w.canvas = FigureCanvasTkAgg(w.fig, master=right)
+            NavigationToolbar2Tk(w.canvas, right).update()
+            w.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+            w.items.bind('<<TreeviewSelect>>', lambda e: self._lib_show_candidates())
+            w.cands.bind('<<TreeviewSelect>>', lambda e: self._lib_assign())
+        w.title("Library matches - " + (trace if source == 'peaks' else "picked spectra"))
+        self._lib_refresh(focus)
+        w.deiconify()
+        w.lift()
+
+    def _lib_close(self):
+        self._lib_win.destroy()
+        self._lib_win = self._lib_source = None
+
+    def _lib_refresh(self, focus=None):
+        w = getattr(self, '_lib_win', None)
+        if w is None or not w.winfo_exists():
+            return
+        sel = w.items.selection()
+        old = self._lib_rows[int(sel[0])][1] if sel and int(sel[0]) < len(getattr(self, '_lib_rows', [])) else None
+        self._lib_rows = self._lib_items()
+        w.items.delete(*w.items.get_children())
+        pick = 0
+        for i, (label, it, _, _) in enumerate(self._lib_rows):
+            w.items.insert('', 'end', iid=str(i), values=(label,) + self._lib_assigned_text(it))
+            if it is (focus if focus is not None else old):
+                pick = i
+        if self._lib_rows:
+            w.items.selection_set(str(pick))
+            w.items.see(str(pick))
+            self._lib_show_candidates(pick)
+        else:
+            w.cands.delete(*w.cands.get_children())
+            w.ax.clear()
+            w.canvas.draw_idle()
+        self._lib_report()
+
+    def _lib_assigned_text(self, it):
+        m = self.lib_assigned(it)
+        if m is None:
+            return ("too weak" if it.get('library', []) is None else "no standard covers the range", '')
+        manual = it.get('library_choice') == m['name']
+        return (m['name'] + ("  (manual)" if manual else ''), '%.1f' % m['match'])
+
+    def _lib_report(self):
+        w = self._lib_win
+        rows = self._lib_rows
+        if self._lib_source == 'peaks':
+            what = "apex (3 spectra) - background at the peak ends"
+        else:
+            what = "picked spectra as shown (range, despike, smoothing)"
+        lines = ["Spectrum   " + what]
+        if rows:
+            lines.append("Range      %g-%g nm" % (rows[0][2][0], rows[0][2][-1]))
+            lines.append("Max shift  %g nm  (! = at the limit)" % rows[0][1]['library'][0]['max_shift']
+                         if rows[0][1].get('library') else "Max shift  %s nm" % self.var_lib_shift.get())
+        lines += ["Library    %d standards, %s" % (len(self._library), os.path.basename(self._library_folder or '')),
+                  "Match      100 x r^2 over the common wavelengths",
+                  "D2 lines   %s" % ("corrected" if self._sp_d2_on() else "as measured")]
+        w.report.config(text="\n".join(lines))
+
+    def _lib_current(self):
+        sel = self._lib_win.items.selection()
+        return self._lib_rows[int(sel[0])] if sel and int(sel[0]) < len(self._lib_rows) else None
+
+    def _lib_show_candidates(self, index=None):
+        w = self._lib_win
+        row = self._lib_rows[index] if index is not None else self._lib_current()
+        if row is None:
+            return
+        it = row[1]
+        w.cands.delete(*w.cands.get_children())
+        lib = it.get('library') or []
+        for r, m in enumerate(lib):
+            at_limit = m['max_shift'] and abs(m['shift']) >= abs(m['max_shift'])
+            w.cands.insert('', 'end', iid=str(r), values=(r + 1, m['name'], '%.1f' % m['match'],
+                                                          ('%+g' % m['shift']) + ('!' if at_limit else '')))
+        a = self.lib_assigned(it)
+        if a is not None:
+            r = lib.index(a)
+            w.cands.selection_set(str(r))
+            w.cands.see(str(r))
+        self._lib_plot(row, a)
+
+    def _lib_plot(self, row, m):
+        w = self._lib_win
+        label, it, wl, y = row
+        w.ax.clear()
+        w.ax.plot(wl, y, color='black', lw=1.2, label=label)
+        if m is not None:
+            w.ax.plot(wl, self._lib_curve(wl, m), color='red', ls='--', lw=1.2,
+                      label="%s  %.1f%%%s" % (m['name'], m['match'], ('  %+g nm' % m['shift']) if m['shift'] else ''))
+        w.ax.set_xlabel("Wavelength (nm)")
+        w.ax.set_ylabel("Absorbance (mAU)")
+        w.ax.legend(loc='upper right', fontsize=8)
+        if psk is not None:
+            psk.style(w.ax, w.fig, set_size=False)
+        w.fig.tight_layout()
+        w.canvas.draw_idle()
+
+    def _lib_assign(self):
+        """Selecting a candidate assigns it to the selected spectrum (rank 1 = back to automatic)."""
+        w = self._lib_win
+        row, sel = self._lib_current(), w.cands.selection()
+        if row is None or not sel:
+            return
+        it = row[1]
+        m = it['library'][int(sel[0])]
+        if m is self.lib_assigned(it):
+            self._lib_plot(row, m)
+            return
+        it['library_choice'] = None if m is it['library'][0] else m['name']
+        self._dirty = True
+        w.items.item(w.items.selection()[0], values=(row[0],) + self._lib_assigned_text(it))
+        self._lib_plot(row, m)
+        if self._lib_source == 'peaks':
+            if self._pk_trace == self._lib_trace and getattr(self, 'tab_peaks', None) is not None:
+                self._pk_fill(self._lib_trace)
+        else:
+            self._sp_update_legend()          # redraws the dashed standards, the choice is kept by name
+
+    LIB_MIN_SIGNAL = 1.0     # mAU: a peak spectrum lower than this (max - min over the range) is not compared
+
+    @staticmethod
+    def peak_spectrum(d, rt, start, end, half=1):
+        """Spectrum of a peak from DAD dataset `d`: the mean of the 2*half+1 spectra around the apex `rt`,
+        minus the background, a straight line in time between the spectra at the peak's start and end
+        (mean of three each). For a peak integrated valley to valley the background is the valley's,
+        which still holds part of the neighbours; for a deconvolution component it is the group's
+        ends. Returns (wl, y) over the whole acquired range."""
+        t, S = d['t'], d['S']
+
+        def mean_at(time):
+            i = int(np.argmin(np.abs(t - time)))
+            return S[max(i - half, 0):i + half + 1].mean(axis=0)
+        apex = mean_at(rt)
+        b0, b1 = mean_at(start), mean_at(end)
+        f = 0.0 if end <= start else min(max((rt - start) / (end - start), 0.0), 1.0)
+        return d['wl'].copy(), apex - (b0 + f * (b1 - b0))
+
+    def _trace_dataset(self, name):
+        """Name of the DAD dataset a trace comes from: the one it was extracted from, or the .D folder of
+        its .ch file (derived traces keep the 'Source' of theirs); None if there is none loaded."""
+        c = self.chromatograms[name]
+        e = c.get('estr')
+        if e and e.get('ds') in self.spectra:
+            return e['ds']
+        src = str(c['info'].get('Source', ''))
+        if src.endswith(' (dad .uv)') and src[:-10] in self.spectra:
+            return src[:-10]
+        folder = os.path.basename(os.path.dirname(src))
+        base = os.path.splitext(folder)[0] if folder.lower().endswith('.d') else None
+        return base if base in self.spectra else None
+
+    def identify_peaks(self, name):
+        """Compare the spectrum of every peak of trace `name` (`peak_spectrum`, cut to the Spectrum range,
+        deuterium lines corrected if that box is ticked) with the library; stores the best three in
+        peak['library'] (None for a spectrum weaker than LIB_MIN_SIGNAL). Returns (dataset, wavelength range
+        used); ValueError, in words, when there is nothing to compare."""
+        ds = self._trace_dataset(name)
+        if ds is None:
+            raise ValueError("The trace has no DAD spectra loaded (.uv of its .D folder).")
+        if not self._library:
+            raise ValueError("No library: choose the folder of the standards (Library folder...).")
+        peaks = self.chromatograms[name]['peaks']
+        if not peaks:
+            raise ValueError("No peaks in the table: detect them first.")
+        d = self.spectra[ds]
+        idx = self._sp_wl_slice(d) if hasattr(self, 'var_sp_w0') else np.arange(len(d['wl']))
+        try:
+            max_shift = float(self.var_lib_shift.get().replace(',', '.'))
+        except ValueError:
+            raise ValueError("Max shift (spectra window, Library box) must be a number.")
+        for p in peaks:
+            wl, y = self.peak_spectrum(d, p['rt'], p['start'], p['end'])
+            wl, y = wl[idx], y[idx]
+            if self._sp_d2_on():
+                y, _ = self.correct_deuterium(wl, y)
+            p['lib_spectrum'] = (wl, y)
+            if np.ptp(y) < self.LIB_MIN_SIGNAL:
+                p['library'] = None
+                continue
+            p['library'] = self._lib_candidates(wl, y, max_shift)
+        return ds, (float(d['wl'][idx[0]]), float(d['wl'][idx[-1]]))
+
+    def _pk_identify(self):
+        n = self._single_selection("Identify")
+        if n is None:
+            return
+        self._lib_init()
+        if not self._library:
+            if not self._choose_library():
+                return
+        try:
+            self.identify_peaks(n)
+        except ValueError as e:
+            messagebox.showerror("Identify", str(e))
+            return
+        self._dirty = True
+        self._pk_fill(n)
+        self.open_library_matches('peaks', n, focus=self._pk_selected_peak())
+
+    def _pk_selected_peak(self):
+        if self._pk_trace not in self.chromatograms:
+            return None
+        peaks = self.chromatograms[self._pk_trace]['peaks']
+        sel = self.tab_peaks.selection()
+        return peaks[int(sel[0]) - 1] if sel and int(sel[0]) <= len(peaks) else None
+
+    def _pk_open_matches(self, event=None):
+        """Double click on a row of the peak table: its candidates in the matches window."""
+        p = self._pk_selected_peak()
+        if p is not None and 'library' in p and 'lib_spectrum' in p:
+            self.open_library_matches('peaks', self._pk_trace, focus=p)
+
+    def _sp_apply_range(self):
+        """Cut every picked spectrum to the range of the fields, from the full DAD spectrum it came from,
+        then redo despike and smoothing. While the text is not a valid range (half typed, no points left)
+        the spectra stay as they are and the reason is shown under the fields."""
+        problem = None
+        for k in self._chosen_spectra:
+            d = self.spectra.get(k['dataset'])
+            if d is None or 'i' not in k:
+                continue
+            try:
+                idx = self._sp_wl_slice(d)
+            except ValueError as e:
+                problem = str(e)
+                break
+            k['wl'] = d['wl'][idx].copy()
+            k['y_raw'] = d['S'][k['i']][idx].copy()
+        info = getattr(self, '_sp_range_info', None)
+        if info is not None and info.winfo_exists():
+            info.config(text=problem or "Empty = whole acquired range", fg='red3' if problem else 'grey30')
+        if problem is None and self._chosen_spectra:
+            self._sp_apply_smoothing()
+            w = self._spec_win
+            if w is not None:
+                w.ax.relim(visible_only=True)
+                w.ax.autoscale(enable=True)       # a new range: show all of it
+                w.canvas.draw_idle()
 
     def _sp_despike_settings(self):
         """Keyword arguments of despike() if spike removal is on and the fields are valid, None if it is
@@ -2173,14 +3014,20 @@ class HPLCManager:
         return dict(window=window | 1 if window else 11, threshold=threshold or 8.0, lo=lo, hi=hi,
                     whole_range=whole)
 
-    def _sp_process(self, k, despike, smoothing):
-        """y of a picked spectrum from its raw data: spikes removed (if asked), then smoothed. Stores the
-        flagged points in k['spikes'] and the description for the CSV header in k['smooth']."""
+    def _sp_process(self, k, despike, smoothing, deuterium=False):
+        """y of a picked spectrum from its raw data: deuterium lines corrected (if asked), spikes removed
+        (if asked), then smoothed. Stores the replaced points in k['spikes'] and the description for the
+        CSV header in k['smooth']."""
         y, tags = k['y_raw'], []
         k['spikes'] = None
+        if deuterium:
+            y, flagged = self.correct_deuterium(k['wl'], y)
+            if flagged.any():
+                k['spikes'] = flagged
+                tags.append('D2')
         if despike is not None:
             y, flagged = self.despike(k['wl'], y, **despike)
-            k['spikes'] = flagged
+            k['spikes'] = flagged if k['spikes'] is None else (k['spikes'] | flagged)
             where = ('%g-%g' % (despike['lo'], despike['hi']) if despike['lo'] is not None and despike['hi'] is not None
                      else '%s-%s' % (despike['lo'] if despike['lo'] is not None else '', despike['hi'] if despike['hi'] is not None else '')
                      if despike['lo'] is not None or despike['hi'] is not None else '')
@@ -2206,18 +3053,20 @@ class HPLCManager:
             ds_problem = None
         except ValueError as e:
             despike, ds_problem = None, str(e)
+        d2 = self._sp_d2_on()
         for k in self._chosen_spectra:
-            self._sp_process(k, despike, (amount, method, poly))
-            k['line'].set_ydata(k['y'])
+            self._sp_process(k, despike, (amount, method, poly), d2)
+            k['line'].set_data(k['wl'], k['y'])      # x too: the range may have changed
         if getattr(self, '_sp_ds_info', None) is not None and self._sp_ds_info.winfo_exists():
             if ds_problem:
                 text = ds_problem
-            elif despike is None:
+            elif despike is None and not d2:
                 text = "Off"
             elif not self._chosen_spectra:
                 text = "Applies to the spectra picked"
             else:
-                text = "Points replaced: " + ", ".join(str(int(k['spikes'].sum())) for k in self._chosen_spectra)
+                text = "Points replaced: " + ", ".join(
+                    str(int(k['spikes'].sum()) if k['spikes'] is not None else 0) for k in self._chosen_spectra)
             self._sp_ds_info.config(text=text, fg='red3' if ds_problem else 'grey30')
         if getattr(self, '_sp_sm_info', None) is not None and self._sp_sm_info.winfo_exists():
             for b in self._sp_poly_buttons:
@@ -2261,9 +3110,30 @@ class HPLCManager:
             w.ax.legend(handles=visible_ones, loc='upper right')
         elif w.ax.get_legend() is not None:
             w.ax.get_legend().remove()
+        self._sp_mark_deuterium(w.ax)
+        self._sp_identify(w)
         w.ax.relim(visible_only=True)
         w.ax.autoscale_view()       # respects the zoom: acts only on the axes that are still automatic
         w.canvas.draw_idle()
+
+    def _sp_mark_deuterium(self, ax):
+        """Shade the deuterium lamp lines that fall inside the visible spectra and label them as
+        artefacts (gid 'd2'); redrawn with the legend, so they follow the picked range."""
+        for a in [a for a in ax.patches + ax.texts if a.get_gid() == 'd2']:
+            a.remove()
+        shown = [k for k in self._chosen_spectra if k.get('visible', True) and len(k['wl'])]
+        if not shown:
+            return
+        lo = min(float(np.min(k['wl'])) for k in shown)
+        hi = max(float(np.max(k['wl'])) for k in shown)
+        note = ', corrected' if self._sp_d2_on() else ''
+        for line, (z0, z1) in zip(self.DEUTERIUM_LINES_NM, self.DEUTERIUM_ZONES_NM):
+            if lo <= line <= hi:
+                ax.axvspan(z0, z1, color='orange', alpha=0.18, lw=0, gid='d2')
+                # label left of the shaded zone, so that it does not cover the artefact itself
+                ax.annotate('D2 lamp line %g nm\n(artefact%s)' % (line, note), (z0, 1.0),
+                            xycoords=('data', 'axes fraction'), xytext=(-2, -3), textcoords='offset points',
+                            rotation=90, va='top', ha='right', fontsize=7, color='darkorange', gid='d2')
 
     def _sp_list_row(self, w, k):
         """Add to the window's list the row for spectrum `k` (tick + remove)."""
@@ -2317,17 +3187,17 @@ class HPLCManager:
         self._sp_color_n += 1
         t = float(d['t'][k])
         raw = d['S'][k][idx].copy()
-        chosen = {'dataset': self.var_sp_set.get(), 't': t, 'wl': d['wl'][idx].copy(), 'y_raw': raw,
-                  'color': color, 'visible': True}
+        chosen = {'dataset': self.var_sp_set.get(), 't': t, 'i': k, 'wl': d['wl'][idx].copy(), 'y_raw': raw,
+                  'color': color, 'visible': True}     # 'i': row of the DAD cube, to cut it again
         try:
             despike = self._sp_despike_settings()
         except ValueError:
             despike = None
-        self._sp_process(chosen, despike, self._sp_smoothing_settings())
+        self._sp_process(chosen, despike, self._sp_smoothing_settings(), self._sp_d2_on())
         chosen['line'], = w.ax.plot(chosen['wl'], chosen['y'], lw=1, color=color, label='%.3f min' % t)
         self._chosen_spectra.append(chosen)
         self._sp_list_row(w, chosen)
-        self._sp_update_legend()
+        self._sp_apply_smoothing()      # also fills the 'Points replaced' and window lines, and the legend
         self._update_markers()       # dashed line on the chromatogram, same color
         w.lift()
 
@@ -2403,7 +3273,9 @@ class HPLCManager:
                 rows.append({**extra, 'Trace': n, 'Source': 'HPLCManager', 'Peak': p['n'], 'RT (min)': p['rt'],
                               'Height (mAU)': p['height'], 'Area (mAU*s)': p['area'],
                               'Area %': p['pct'], 'Start (min)': p['start'], 'End (min)': p['end'],
-                              'Width (min)': np.nan, 'Type': ''})
+                              'Width (min)': np.nan,
+                              'Type': ('Deconvolved %s' % ('EMG' if p['fit']['shape'] == 'emg' else 'Gaussian'))
+                              if 'fit' in p else '', **self._ident_columns(p)})
             for p in c['cs_peaks']:
                 rows.append({'Trace': n, 'Source': 'ChemStation', 'Peak': p['n'], 'RT (min)': p['rt'],
                               'Height (mAU)': p['height'], 'Area (mAU*s)': p['area'],
@@ -2414,7 +3286,25 @@ class HPLCManager:
         if any('Amount (mol)' in r for r in rows):
             columns += ['Epsilon (L/mol/cm)', 'Cell path (mm)', 'Flow (mL/min)', 'Injected volume (uL)',
                         'Molar mass (g/mol)', 'Amount (mol)', 'Concentration (uM)', 'Mass injected (ng)']
+        if any('Library' in r for r in rows):
+            columns += self.LIB_CSV_COLUMNS
         return pd.DataFrame(rows, columns=columns)
+
+    LIB_CSV_COLUMNS = ['Library', 'Library match %', 'Library shift (nm)', 'Library choice', 'Library candidates']
+
+    @classmethod
+    def _ident_columns(cls, p):
+        """Peaks CSV columns of the library comparison: the assigned standard, whether it is the best or
+        chosen by hand, and all the candidates with their match %."""
+        if 'library' not in p:
+            return {}
+        m = cls.lib_assigned(p)
+        if m is None:
+            return {'Library': 'too weak' if p['library'] is None else 'none', 'Library match %': np.nan,
+                    'Library shift (nm)': np.nan, 'Library choice': '', 'Library candidates': ''}
+        return {'Library': m['name'], 'Library match %': round(m['match'], 2), 'Library shift (nm)': m['shift'],
+                'Library choice': 'manual' if p.get('library_choice') == m['name'] else 'best',
+                'Library candidates': '; '.join('%s %.1f' % (c['name'], c['match']) for c in p['library'])}
 
     def spectra_table(self):
         """DataFrame of the picked and selected (ticked) spectra in the spectra window:

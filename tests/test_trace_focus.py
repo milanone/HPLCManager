@@ -43,6 +43,11 @@ class TestActiveTrace(unittest.TestCase):
         self.app.process_file(SAMPLE)
         self.app.refresh_view()
         self.root.update()
+        # the trace created on opening has the reference of the first recorded signal (dad1A: 360,100);
+        # the traces added by the tests
+        # below are without reference unless they say otherwise
+        self.first = self.names()[0]
+        self.set_params(ref=False)
 
     def tearDown(self):
         for w in self.root.winfo_children():
@@ -71,24 +76,25 @@ class TestActiveTrace(unittest.TestCase):
             self.app._sp_ref_state()
 
     def test_user_sequence(self):
-        # first trace: 280/4, no reference (the one created on opening)
-        self.assertEqual(self.names(), ['009-0201 280,4 no ref'])
+        # first trace: 280/4 with the reference of dad1A (the one created on opening)
+        self.assertEqual(self.names(), [self.first])
+        self.assertEqual(self.first, '009-0201 280,4 ref 360,100')
         # second: 254/4 with Add as new
         self.set_params(l=254)
         self.app._sp_extract(True)
-        self.assertEqual(self.names(), ['009-0201 280,4 no ref', '009-0201 254,4 no ref'])
+        self.assertEqual(self.names(), [self.first, '009-0201 254,4 no ref'])
         # the new one is selected: Update changes its wavelength, the first is not touched
         self.assertEqual(self.app._selected(), ['009-0201 254,4 no ref'])
-        before = self.app.chromatograms['009-0201 280,4 no ref']['df']['mAU'].to_numpy().copy()
+        before = self.app.chromatograms[self.first]['df']['mAU'].to_numpy().copy()
         self.set_params(l=300)
         self.app._sp_extract(False)
-        self.assertEqual(self.names(), ['009-0201 280,4 no ref', '009-0201 300,4 no ref'])
-        np.testing.assert_array_equal(self.app.chromatograms['009-0201 280,4 no ref']['df']['mAU'], before)
+        self.assertEqual(self.names(), [self.first, '009-0201 300,4 no ref'])
+        np.testing.assert_array_equal(self.app.chromatograms[self.first]['df']['mAU'], before)
         # the modified one stays selected: a second Update (bandwidth) still acts on it
         self.assertEqual(self.app._selected(), ['009-0201 300,4 no ref'])
         self.set_params(b=8)
         self.app._sp_extract(False)
-        self.assertEqual(self.names(), ['009-0201 280,4 no ref', '009-0201 300,8 no ref'])
+        self.assertEqual(self.names(), [self.first, '009-0201 300,8 no ref'])
 
     def test_selecting_a_trace_reloads_the_parameters(self):
         self.set_params(l=254, b=8, ref=(400, 20))
@@ -116,7 +122,7 @@ class TestActiveTrace(unittest.TestCase):
         self.select_row(1)                                 # back to the second (254)
         self.set_params(l=260)
         self.app._sp_extract(False)
-        self.assertEqual(self.names(), ['009-0201 280,4 no ref', '009-0201 260,4 no ref',
+        self.assertEqual(self.names(), [self.first, '009-0201 260,4 no ref',
                                        '009-0201 320,4 no ref'])
         self.assertEqual(self.app._selected(), ['009-0201 260,4 no ref'])
 
@@ -133,7 +139,7 @@ class TestActiveTrace(unittest.TestCase):
         self.app._sp_extract(False)
         self.assertIn('009-0201 300,4 ref 360,100', self.names())
         self.assertIn('009-0201 254,4 no ref', self.names())
-        self.assertIn('009-0201 280,4 no ref', self.names())          # the first, untouched
+        self.assertIn(self.first, self.names())          # the first, untouched
 
     def test_non_extracted_trace_falls_back_to_the_last(self):
         # with a recorded channel selected (not extracted from the spectra) Update does not touch it
@@ -148,7 +154,8 @@ class TestActiveTrace(unittest.TestCase):
         self.set_params(l=300)
         self.app._sp_extract(False)
         np.testing.assert_array_equal(self.app.chromatograms[channel]['df']['mAU'], before)
-        self.assertTrue(any(n.endswith('300,4 no ref') for n in self.names()))
+        # selecting dad1A loaded its reference (Ref=360,100) into the panel
+        self.assertTrue(any(n.endswith('300,4 ref 360,100') for n in self.names()))
 
     def test_session_keeps_the_parameters(self):
         self.set_params(l=254, b=8, ref=(400, 20))

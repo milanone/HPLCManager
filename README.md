@@ -15,18 +15,34 @@ time, look at the pressure and gradient the instrument recorded, integrate peaks
 (`.uv`) are loaded and one extracted trace is shown, together with the signals recorded by the instrument
 (`.ch`); untick File -> "Also load recorded channels" to load the extracted trace only.
 
+**Trace list.** *Hide* / *Show* act on the selected traces; *Hide others* leaves only the selected ones on the plot
+(showing them if they were hidden), and View -> *Show All* (also in the list's right-click menu) brings all back.
+Hidden traces stay in the list, greyed.
+
 **Detector signal panel.** Set wavelength, bandwidth and an optional reference band (checkbox off = no
 reference). Enter or *Update trace* recomputes the extracted trace selected in the list; *Add as new* creates another
 one, which becomes the selected one. Click a trace in the list and its wavelength, bandwidth and reference
-come back into the panel, ready to edit.
+come back into the panel, ready to edit; for a recorded channel (`.ch`) they are read from its signal description
+(`Sig=475,16  Ref=700,100`; with `Ref=off` the reference is unticked). When a `.D` folder is opened, the first
+extracted trace takes the wavelength and the reference of the first recorded signal, with a 4 nm band. The program
+does not search for a reference by itself: the one of the trace is a starting point, to be adjusted by hand until
+the trace is as flat as possible where nothing elutes.
 *Several wavelengths...* opens a dialog: choose how many traces you want and, for each, wavelength,
 bandwidth and an optional reference (every row has its own); all are extracted in one go.
 
 **Spectra.** Click on the chromatogram (also while the toolbar's zoom/pan is active; dragging still
 zooms/pans; Shift+click works even with the checkbox off) to see the spectrum at that time. A dashed line
-marks each picked time. The wavelength range of the spectra is chosen beforehand in the panel (*Spectrum
-range*, from / to; empty = the whole acquired range): it applies to the spectra picked afterwards, to their CSV
-export and to the time-wavelength map. The *Smoothing* box in the spectra window works as in
+marks each picked time. The deuterium lamp lines (486 and 656.1 nm) are shaded in the spectra plot and labelled as
+artefacts: the detector does not cancel them exactly, and in low spectra they look like small bands (on the
+G7115A detector about 2 mAU at 482-486 nm and 8 mAU at 652-658 nm, in every spectrum of the run; nothing was
+seen at 486 nm on the G1315B). *Correct deuterium lines* (in the *Spikes* box, on by default) replaces 480-490 and
+650-660 nm with a straight line between the points beside them, in every picked spectrum, before spike removal and
+smoothing; the replaced points get red crosses and the CSV header says `D2`. The small dip after the 656 nm line
+(about -1.4 mAU at 660-668 nm on the G7115A) is left as it is: a wider interval would also flatten real bands
+there. Unticking it brings the raw data back. The wavelength range of the spectra is chosen beforehand in the panel (*Spectrum
+range*, from / to; empty = the whole acquired range) in the panel or in the *Spectrum range* box of the spectra
+window: the two show the same values, and every change cuts again all the picked spectra (from their full DAD
+spectrum), the ones picked afterwards, their CSV export and the time-wavelength map. The *Smoothing* box in the spectra window works as in
 LabSpectrumManager: the *Amount* slider goes from no smoothing to a window of about 10% of the points (logarithmic
 scale), with a repeated moving average or a Savitzky-Golay filter of order 2, 3 or 4 (which keeps band heights
 better); the window in use is shown below. It applies at once to all the picked spectra and to those picked
@@ -41,9 +57,62 @@ spikes are. In the spectra window a list on the right lets you untick a spectrum
 (its dashed line and the CSV export follow) or remove it with the cross. A time-wavelength map is also
 available.
 
+**Identification with a library of standard spectra.** The *Library* box of the spectra window takes a folder of
+standard spectra (*Library folder...*, remembered in `~/.hplcmanager.json`; without a choice, the folder
+`spectral library` beside the program, if present: it is not in the repository, since the spectra of public databases
+such as PhotochemCAD are not ours to redistribute): every `.txt` or `.csv` table in it, with
+the wavelength in the first column and one spectrum per further column, separated by tab, `;`, `,` or spaces, after
+an optional header line that names the spectra (the PhotochemCAD text files read as they are, and so does the CSV of
+*Export picked spectra*, so a standard run on this instrument can join the library). With *Compare with the
+library* ticked, every visible picked spectrum is compared with every standard over the wavelengths they share (at
+least 20 points; the *Spectrum range* limits them, e.g. 350-600 nm for carotenoids, so that the UV bands of other
+compounds stay out): match = 100 x r² (%), r being the correlation coefficient, so 100% is the same shape whatever
+the concentration and a constant offset. The standard can move by up to *Max shift* nm (default 5), since the band
+position depends on the solvent and the standards are seldom in the eluent. The assigned standard is drawn dashed
+over each spectrum, scaled. The comparison follows every change of the spectra (range, smoothing, despike).
+
+**Library matches window.** Ticking *Compare with the library* (or *Matches...*) opens it: the compared spectra with
+the standard assigned to each and its match %; the ten best candidates of the selected spectrum with match % and
+shift (`!` = at the limit, the best may lie beyond); the spectrum with the selected candidate drawn over it; a short
+report of the settings (how the spectrum was taken, range, max shift, library, deuterium correction). Selecting a
+candidate assigns it (marked *manual*; rank 1 returns to the automatic choice); a choice made by hand is kept when
+the spectra are compared again, as long as that standard is still among the candidates. Limits: the spectrum taken
+at a point of a group of overlapping peaks is a mixture, and carotenoids of similar structure have nearly the same
+spectrum (on a real run, canthaxanthin 100.0% and astaxanthin 99.9% for the same peak; beta-carotene, zeaxanthin and
+bixin within 0.3%): the match narrows the candidates, the retention time of a standard decides.
+
+![Library matches window](screenshot_library.png)
+
+*Identify peaks* in the Peaks panel does the same for every peak of the table (also the components of a
+deconvolution), with the spectrum of the peak: the mean of the three spectra at the apex minus the background, a
+straight line in time between the spectra at the start and at the end of the peak. It needs the DAD spectra of the
+trace's `.D` folder; it uses the *Spectrum range*, the deuterium correction and the *Max shift* of the spectra
+window, and the library folder (asked for if none is set), and opens the matches window for the peaks; a double
+click on a row of the peak table opens it at that peak. The *Library* column shows the assigned standard; a peak
+whose spectrum spans less than 1 mAU is marked `-` (too weak to compare). The peaks CSV gets the assigned standard,
+its match % and shift, whether it is the best or chosen by hand, and all the candidates with their match %. The background at the
+ends of a valley-to-valley peak still holds part of its neighbours, and a deconvolution component takes the
+background at the ends of the whole group, so the spectrum of a component of an unresolved group is still a
+mixture.
+
 **Peaks.** Detection and integration with a table (RT, height, area, area %); red triangles mark the peaks
 ChemStation reported, for comparison. The top of the panel names the trace the table belongs to and its
 wavelength, bandwidth and reference. Also Smoothing (Savitzky-Golay), Trim, Normalize.
+
+**Deconvolution of overlapping peaks.** *Detect & integrate* draws each peak's baseline between the two minima
+beside it: in a group of peaks that are not resolved, those minima sit high on the neighbouring peaks and most of
+the area is lost (on a 475 nm group of five peaks in a real run, 98 of 307 mAU*s). In the *Deconvolution* box of the
+Peaks panel, type the start and end of the group (just outside it, where the trace is back on its baseline: the
+baseline is the straight line between them), the number of peaks (empty = the number of maxima; one more picks
+up a shoulder, which starts where the previous fit leaves the largest residual) and the shape, then *Deconvolve*.
+The group is fitted by least squares as a sum of exponentially modified Gaussians (EMG, a Gaussian with an
+exponential tail, the usual shape of a chromatographic peak; one tail time shared by the whole group) or of
+Gaussians. The components replace the peaks of the table that fall in the interval (marked `*`, type
+`Deconvolved EMG` in the CSV), are drawn dashed on the plot, and can be used for the concentration. The box
+reports the residual (rms and R²) and the group area. On that group, 5 EMG components leave a residual of
+0.05 mAU (R² 0.9998) and add up to the whole area; Gaussians fit worse and split the first peak into two. The
+areas of components that overlap strongly depend on the chosen shape and count: they are an estimate, not a
+measurement, and a broad component may hide two compounds (the spectra across it tell).
 
 **Concentration from the molar absorption coefficient.** Select one or more peaks in the table, enter
 epsilon (L/mol/cm) and, optionally, the molar mass: the amount is *n = flow x area / (epsilon x cell

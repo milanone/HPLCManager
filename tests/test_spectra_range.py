@@ -58,5 +58,33 @@ class TestRange(unittest.TestCase):
             self.slice('301', '301.5')
 
 
+class TestRecut(unittest.TestCase):
+    """A new range cuts the spectra already picked again, from their full DAD spectrum."""
+
+    def setUp(self):
+        wl = np.arange(190.0, 802.0, 2.0)
+        S = np.vstack([wl * 0 + 1.0, wl / 100.0])           # two instants
+        self.app = hplc.HPLCManager.__new__(hplc.HPLCManager)
+        self.app.spectra = {'run': {'wl': wl, 'S': S}}
+        self.app._spec_win = None
+        self.app._chosen_spectra = [{'dataset': 'run', 'i': 1, 'wl': wl[:10], 'y_raw': S[1][:10]}]
+        self.called = []
+        self.app._sp_apply_smoothing = lambda: self.called.append(True)
+
+    def test_recut_from_the_full_spectrum(self):
+        self.app.var_sp_w0, self.app.var_sp_w1 = Var('400'), Var('500')
+        self.app._sp_apply_range()
+        k = self.app._chosen_spectra[0]
+        self.assertEqual((k['wl'][0], k['wl'][-1], len(k['wl'])), (400.0, 500.0, 51))
+        np.testing.assert_allclose(k['y_raw'], k['wl'] / 100.0)
+        self.assertEqual(self.called, [True])
+
+    def test_invalid_text_leaves_the_spectra(self):
+        self.app.var_sp_w0, self.app.var_sp_w1 = Var('4'), Var('5')        # half typed: no points
+        self.app._sp_apply_range()
+        self.assertEqual(len(self.app._chosen_spectra[0]['wl']), 10)
+        self.assertEqual(self.called, [])
+
+
 if __name__ == '__main__':
     unittest.main()

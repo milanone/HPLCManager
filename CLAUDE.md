@@ -38,7 +38,7 @@ the spectra) = `{ds, l, b, ref, rb}`, the parameters it was computed with. `self
 'wl', 'S', 'info'}}` (DAD cube), `self.instrument` = `{folder name: {'signals', 'modules', 'column'}}`.
 
 **Loading** (`process_file`): a `.D` folder loads `.uv` (`_load_uv`), the instrument registers
-(`_load_instrument`), and runs `_initial_extraction()` (first recorded signal's wavelength, 4 nm, reference off);
+(`_load_instrument`), and runs `_initial_extraction()` (first recorded signal's wavelength and reference, 4 nm);
 its `.ch` files load too (File -> "Also load recorded channels", on at every start; always if there is no `.uv`;
 the Tk tests that want the extracted trace alone switch it off). A single `.ch`
 or a two-column CSV also loads. `_reset_view` makes the next redraw autoscale (new data); otherwise
@@ -49,7 +49,21 @@ mean of the band minus the same for the reference, with the empirical `UV_OFFSET
 (`open_spectra`): `_sp_extract(False)` (*Update trace*, also Enter in a field) replaces **the selected extracted
 trace** in place (`_sp_target()`: the selected trace if it has `estr` and belongs to the dataset; else the last
 touched one, `_sp_live[ds]`); `_sp_extract(True)` (*Add as new*) adds one and selects it. Selecting a trace in the
-list (`_on_selection()`) loads its wavelength/bandwidth/reference into the panel. `open_multi_extraction()` is the
+list (`_on_selection()` -> `_sp_load_selected()`) loads its wavelength/bandwidth/reference into the panel: from
+`estr`, or for a recorded channel and its derived traces from `signal_parameters(info)` (`Sig=.. Ref=..` of
+`info['Signal']`; no reference = unticked). `_initial_extraction()` starts from the first channel's `Sig`/`Ref`
+(`_sp_initial_values(lam, ref, rb)`). **No automatic reference search** (Francesco, 2026-12-10): he adjusts it by hand
+for the flattest trace. A heuristic was tried and dropped the same day (longest band of the run's maximum spectrum +
+150 nm): on two real LTS runs outside the repository the 470 nm band (7-16 mAU) did not stand out of the tail of the
+UV bands, so it proposed 428 nm, inside the analyte band; the red region also has transient artefacts of 35-77 mAU at
+660 nm (14 and 29.6 min) and ~6 mAU at 640-670 nm near the injection front. The spectra
+window shades the deuterium zones as artefacts (`_sp_mark_deuterium()`, gid 'd2', label left of the zone) and
+`correct_deuterium()` (checkbox *Correct deuterium lines*, `var_sp_d2_on`, on by default; `_sp_process(...,
+deuterium)` runs it first, tag `D2`, flags merged into `k['spikes']`) interpolates over `DEUTERIUM_ZONES_NM`
+(480-490, 650-660, inclusive; only zones with points on both sides). Measured on the LTS baseline (median spectrum
+of the run): +2 mAU at 482-486, +8 mAU at 652-658, then -1.4 mAU at 660-668 nm (left alone, Francesco chose
+650-660 to spare real bands such as chlorophyll near 660-665 nm); the A.10 run has nothing at 486 nm. Tests:
+`tests/test_panel_from_trace.py`, `tests/test_spectrum_despike.py` (no window). `open_multi_extraction()` is the
 "Several wavelengths" dialog (N rows, each with wavelength, bandwidth and an optional reference) over
 `extract_series()` (all or nothing).
 
@@ -61,8 +75,47 @@ the spectra window (`_sp_window`) lists them with a checkbox (`_sp_toggle`) and 
 `_visible_markers()` / `_update_markers()`, without a full redraw (zoom kept) and are removed from saved
 figures (`_copy_figure`). Time-wavelength map: `_sp_map`.
 The wavelength range (panel fields `var_sp_w0` / `var_sp_w1`, empty = no limit; `_sp_wl_slice()`) is applied when a
-spectrum is picked, so `_chosen_spectra` and the CSV hold only that range (older picks keep theirs), and to the map;
-not to *Export Full DAD Data*. Tests: `tests/test_spectra_range.py` (no window).
+spectrum is picked, so `_chosen_spectra` and the CSV hold only that range, and to the map; not to *Export Full DAD
+Data*. The spectra window has the same two variables in its *Spectrum range* box (`_sp_build_range`, Francesco
+2026-12-10): typing in either place shows in the other, and `trace_add` (in `_sp_traces`) runs `_sp_apply_range()`,
+which cuts every picked spectrum again from the cube row `k['i']` (stored at pick time) and redoes despike/smoothing;
+a text that is not a valid range leaves the spectra and shows the reason in red under the fields.
+Spectral library (Francesco, 2026-12-10): folder `spectral library/` in the project, **gitignored** (third-party
+data, not to be published; the Drive mirror copies it), the default when `APP_CONFIG` has no `library`
+(`LIB_DEFAULT_FOLDER`, `_lib_init`). It holds all 121 PhotochemCAD carotenoid absorption spectra (downloaded
+2026-12-10 from `photochemcad.com/downloads/databases/carotenoids/<ID>/<ID>.absorption.txt`, one request every 4 s,
+names `<ID>_<slug>.txt`): 94 at room temperature in the folder, 27 at 77 K in the `77 K` subfolder, which is not
+read (sharper bands; `load_library` is not recursive). Normalised to 1, 0.5 nm step, ending at 700 nm. Plus two
+spectra measured on the LTS DAD (2026-12-10, from a 2024 lutein standard run on the C30, same gradient as the egg
+runs): `LTS_lutein-std_C30.txt` (main peak 15.49 min, maxima 444/472, = PhotochemCAD Lutein (HPLC) 100.0) and
+`LTS_lutein-std-minor-peak_C30.txt` (17.62 min, ~5% of the main peak, 450/476, zeaxanthin (MeOH-MTBE) 99.9): apex
+minus the line between the spectra 0.15 min before and after, D2 corrected, 220-700 nm, normalised to 1 at the
+maximum over 350-600 nm.
+`read_standard_file()` (header line optional, tab/;/,/space, several columns, rows sorted), `load_library(folder)`,
+`match_spectrum(wl, y, standards, max_shift, step=1)` (match % = 100 x r^2 over the common points, >=
+`LIB_MIN_POINTS`; shift scanned; `np.polyfit` scale/offset for the overlay). Each compared item (picked spectrum `k` or
+peak `p`) keeps `item['library']` = the `LIB_TOP_N` (10) candidates from `_lib_candidates()` ({name, match, shift,
+scale, offset, max_shift}; None = too weak, [] = no overlap) and `item['library_choice']` = the name chosen by hand
+(None = automatic); `lib_assigned(item)` gives the choice if still among the candidates, else rank 1. UI
+`_sp_build_library()` (folder in `APP_CONFIG` `~/.hplcmanager.json`, key `library`; `var_lib_on`, `var_lib_shift`
+traced in `_sp_traces`; *Matches...*), `_sp_identify(w)` called by `_sp_update_legend` (dashed `gid='libmatch'` line of
+the assigned standard via `_lib_curve`). **Matches window** (Francesco 2026-12-10: candidates in a popup, choosable by
+hand, a dry report instead of text under the plot): `open_library_matches(source, trace, focus)` ('peaks' or
+'spectra'), one Toplevel `_lib_win`: items Treeview (`_lib_items`, `_lib_rows` = (label, item, wl, y)), candidates
+Treeview (`_lib_show_candidates`; selecting = `_lib_assign`, which ignores the programmatic selection of the
+already-assigned row, then refreshes the peak table or `_sp_update_legend`), plot (`_lib_plot`, psk style), report
+label in Consolas (`_lib_report`). Opened by ticking the box (`_sp_library_toggled`), *Matches...*, *Identify peaks*,
+double click on the peak table (`_pk_open_matches`); `_sp_identify` refreshes it when its source is 'spectra'.
+Peaks: *Identify peaks* (`_pk_identify` -> `identify_peaks(name)`): dataset from `_trace_dataset()` (estr ds,
+'X (dad .uv)' Source, or the .D folder of the .ch Source), `peak_spectrum(d, rt, start, end)` (mean of 3 spectra at
+the apex minus the straight line in time between the spectra at start and end, 3 each), Spectrum range +
+`correct_deuterium` if ticked, stored in `p['lib_spectrum']`, `LIB_MIN_SIGNAL` 1 mAU; table column 'Library'
+(`_ident_cell`, assigned name), CSV `LIB_CSV_COLUMNS` (`_ident_columns`: assigned, match %, shift, best/manual, all
+candidates); `_lib_init()` shares the state with the spectra window. On the ETAC DAD1B table (5-25 min, prominence 1,
+group deconvolved, 94 standards): 16.258 canthaxanthin (MeOH) 100.0, astaxanthin (2M-THF) 99.9; 16.667 beta-carotene
+(HPLC) 99.9; 16.473 bixin 98.7 (a mixture); the 14.2 min disturbance 65 (not a carotenoid). Tested once in the real
+window (Identify, choice by hand reaching the peak table, Matches... from the spectra window). Not yet: export of the
+match spectra. Tests: `tests/test_library.py` (no window). Tests: `tests/test_spectra_range.py` (no window).
 Spectrum smoothing, ported from LabSpectrumManager's Smoothing panel (same filters and slider law, plain numpy):
 `_sp_build_smoothing()` puts Amount slider / method / poly in the spectra window (`var_sp_sm_amount`,
 `var_sp_sm_method`, `var_sp_sm_poly`, kept when the window is reopened); `smoothing_window()` (window always odd, so
@@ -82,6 +135,10 @@ it also flags points at 200-210 nm (steep absorption edge, noisy) and, in the 4 
 244-282 nm. No detector tried (3 variants) told those apart from spikes, hence the From/To interval. Tests:
 `tests/test_spectrum_despike.py`.
 
+**Trace list.** `hide_selected` / `show_selected`, `hide_others` (button "Hide others", View menu, right-click: only the
+selection stays visible; nothing selected = no change) and `show_all` (View menu, right-click) set `'hidden'`.
+Tests: `tests/test_hide_others.py` (no window).
+
 **Plot.** The trace legend is fixed at `upper right` (with `best` matplotlib recomputes it on every redraw and it
 jumps when the cursor line passes over it); the cursor readout sits right under it, anchored to the same edge.
 
@@ -92,6 +149,19 @@ integrator is not replicated. Also Smoothing, Trim, Normalize (each derived trac
 `self._dirty`). The first line of the panel (`_pk_trace_label`, set by `_pk_fill`) names the trace and its wavelength
 from `signal_description()`: `estr` for traces extracted here, else the `Sig=.. Ref=..` of `info['Signal']` (derived
 traces keep it), '-' for a CSV trace. Tests in `tests/test_quantify.py`.
+
+**Deconvolution** (`_build_deconvolution_panel`, `_pk_deconvolve`, classmethod `deconvolve(t, y, t0, t1,
+n_peaks=None, shape='emg')`, static `peak_component(t, fit)`; `DECONV_SHAPES`): asked by Francesco because the
+valley-to-valley baselines of `_pk_apply` lose most of an unresolved group (a real LTS run outside the repository,
+DAD1B 475 nm, 16.1-17.35 min: 58 mAU*s with prominence 5, 98 with prominence 1, against 307 above the group baseline).
+Baseline = line between the mean of the first and last 3 points; components EMG (scipy `exponnorm`, one tau shared:
+a free tau per peak is ambiguous) or Gaussian, area/centre/sigma each; start from the maxima of the smoothed group,
+extra components where the smoothed residual is largest; `least_squares` with bounds. Components carry `'fit'`
+(shape, area in mAU*min, mu, sigma, tau, t0/t1, y0/y1) and replace the table peaks whose RT is in the interval;
+`_redraw` fills each component dashed above the group baseline, the table marks them `*`, `peaks_table` writes Type
+`Deconvolved EMG/Gaussian`. On that group 5 EMG: areas 129.7 / 110.6 / 36.4 / 23.4 / 7.3, rms 0.053 mAU, R² 0.9998,
+tau 0.066 min; Gaussians fit worse (rms 0.10) and split the first peak. Never compared with standards of known
+amount. Tests: `tests/test_deconvolution.py` (synthetic EMG groups, no window). Tried once in the real window.
 
 **Concentration** (`quantify`, static: Beer-Lambert integrated over the peak, flow x area / (eps x path)): fields
 under the peak table (`_build_quant_panel`), applied to the peaks selected in that table (`_pk_quantify`); the
@@ -108,7 +178,9 @@ gives either date (the LTS 01.11 release notes only carry the date of their late
 
 **Column in the metadata** is labelled `Column (ChemStation)` / `Col. size (ChemStation)`: it is what ChemStation
 registered (RFID column tag or column table), which can be stale. In the LTS sample it says C18 while Francesco had
-mounted a C30 (03/12/2026); he chose to keep only the clearer label, no override field.
+mounted a C30 (03/12/2026); he chose to keep only the clearer label, no override field. Francesco (2026-12-10): all
+his LTS carotenoid runs, including the 2024 lutein standards, were made on the C30; "Eclipse XDB-C18" is a labelling
+error of the instrument.
 
 **Instrument data.** `read_diagnostics()` (LCDIAG.REG) and `read_acqres()` (ACQRES.REG) read the `.REG`
 registers; `read_folder_metadata()` adds Report00.CSV, RUN.LOG and the column/modules to the metadata (shown
