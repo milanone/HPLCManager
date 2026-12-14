@@ -57,6 +57,12 @@ spikes are. In the spectra window a list on the right lets you untick a spectrum
 (its dashed line and the CSV export follow) or remove it with the cross. A time-wavelength map is also
 available.
 
+**Local baseline and matching range.** Tick *Subtract* in the *Local baseline* box of the spectra window to remove
+from each picked spectrum the background under its peak: a straight line in time between the spectra at the two feet
+of the peak (found on the chromatogram, or taken from the peak table), or between the times typed in *At (min)* (one
+time = that spectrum). The times used are listed in the box and written in the CSV header. The library comparison of
+picked spectra covers what the plot shows: zooming or panning compares again over the visible wavelengths.
+
 **Identification with a library of standard spectra.** The *Library* box of the spectra window takes a folder of
 standard spectra (*Library folder...*, remembered in `~/.hplcmanager.json`; without a choice, the folder
 `spectral library` beside the program, if present: it is not in the repository, since the spectra of public databases

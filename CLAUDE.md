@@ -127,6 +127,18 @@ group deconvolved, 94 standards): 16.258 canthaxanthin (MeOH) 100.0, astaxanthin
 (HPLC) 99.9; 16.473 bixin 98.7 (a mixture); the 14.2 min disturbance 65 (not a carotenoid). Tested once in the real
 window (Identify, choice by hand reaching the peak table, Matches... from the spectra window). Not yet: export of the
 match spectra. Tests: `tests/test_library.py` (no window). Tests: `tests/test_spectra_range.py` (no window).
+**Matching range and local baseline** (Francesco, 2026-12-14): picked spectra are compared over what the spectra
+plot shows (`_sp_view_range`: the x limits once zoomed or panned, else everything picked; `in_view`; `xlim_changed`
+-> `_sp_view_changed`, deferred 150 ms; the range used is `k['lib_range']`, shown in the matches report). He rejected
+a fixed matching range. *Local baseline* box (`_sp_build_baseline`, off by default): `_sp_set_baselines` puts in
+`k['base']` the line in time between the spectra at two times (`baseline_spectrum`), subtracted first by
+`_sp_process` (tag `BL..min` in the CSV header). Times: the two fields (one = that spectrum), else `k['auto_bases']`
+from `local_bases` at pick time (ends of the table peak containing the time, else uphill to the top and down to the
+valley or to where the descent flattens, on the trace selected in the list). Peaks keep their own subtraction
+(`peak_spectrum`) and use the Spectrum range, not the zoom of the matches window. Tests:
+`tests/test_spectrum_baseline.py`; tried once in the real window (lutein peak of a real LTS run: peridinin 64%
+without subtraction, lutein 99.9% with it and zoomed to 350-600 nm).
+
 Spectrum smoothing, ported from LabSpectrumManager's Smoothing panel (same filters and slider law, plain numpy):
 `_sp_build_smoothing()` puts Amount slider / method / poly in the spectra window (`var_sp_sm_amount`,
 `var_sp_sm_method`, `var_sp_sm_poly`, kept when the window is reopened); `smoothing_window()` (window always odd, so

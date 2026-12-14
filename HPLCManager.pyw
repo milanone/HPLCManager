@@ -2194,7 +2194,8 @@ class HPLCManager:
             return self._spec_win
         w = tk.Toplevel(self.root)
         w.title("DAD spectra")
-        w.geometry("1000x780")       # tall enough for the boxes of the right column
+        # tall enough for the boxes of the right column, as far as the screen allows
+        w.geometry("1000x%d" % min(880, w.winfo_screenheight() - 80))
         # list on the right (fixed width, scrollable), plot on the left
         w.f_picked = tk.Frame(w, width=200)
         w.f_picked.pack(side=tk.RIGHT, fill=tk.Y)
@@ -2204,6 +2205,7 @@ class HPLCManager:
         tk.Button(w.f_picked, text="Clear all", command=self._sp_clear).pack(side=tk.BOTTOM, pady=6)
         self._sp_build_smoothing(w.f_picked)
         self._sp_build_despike(w.f_picked)
+        self._sp_build_baseline(w.f_picked)
         self._sp_build_range(w.f_picked)
         self._sp_build_library(w.f_picked)
         cv = tk.Canvas(w.f_picked, highlightthickness=0)
@@ -2223,6 +2225,7 @@ class HPLCManager:
         w.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
         w.ax.set_xlabel("Wavelength (nm)")
         w.ax.set_ylabel("Absorbance (mAU)")
+        w.ax.callbacks.connect('xlim_changed', lambda ax: self._sp_view_changed(w))
         w.bind('<Destroy>', lambda e: self._sp_window_closed(e, w))
         self._spec_win = w
         return w
@@ -2705,14 +2708,44 @@ class HPLCManager:
         except ValueError as e:
             self._lib_show_info("\n" + str(e))
             return
+        view = self._sp_view_range(w.ax)
+        self._lib_view = view
         for k in shown:
-            k['library'] = self._lib_candidates(k['wl'], k['y'], max_shift)
+            wl, y = self.in_view(k['wl'], k['y'], view)      # compared over what is on screen
+            k['lib_range'] = (float(wl[0]), float(wl[-1])) if len(wl) else None
+            k['library'] = self._lib_candidates(wl, y, max_shift)
             m = self.lib_assigned(k)
             if m is not None:
-                w.ax.plot(k['wl'], self._lib_curve(k['wl'], m), ls='--', lw=1.0, color=k['color'], alpha=0.8,
+                w.ax.plot(wl, self._lib_curve(wl, m), ls='--', lw=1.0, color=k['color'], alpha=0.8,
                           gid='libmatch', label='_libmatch')
         if getattr(self, '_lib_source', None) == 'spectra':
             self._lib_refresh()
+
+    @staticmethod
+    def _sp_view_range(ax):
+        """Wavelength limits of a zoomed or panned spectra plot; None while the axis is automatic (then
+        everything picked is on screen)."""
+        return None if ax.get_autoscalex_on() else tuple(sorted(ax.get_xlim()))
+
+    @staticmethod
+    def in_view(wl, y, view):
+        """(wl, y) restricted to the limits `view` = (lo, hi); unchanged if view is None."""
+        if view is None:
+            return wl, y
+        keep = (wl >= view[0]) & (wl <= view[1])
+        return wl[keep], y[keep]
+
+    def _sp_view_changed(self, w):
+        """After a zoom, pan or Home of the spectra plot: compare again over the new range. Deferred to
+        idle time, so a drag or the redraw's own autoscaling does not compare at every step."""
+        def later():
+            w.pending = False
+            if (w.winfo_exists() and self._spec_win is w and getattr(self, 'var_lib_on', None) is not None
+                    and self.var_lib_on.get() and self._sp_view_range(w.ax) != getattr(self, '_lib_view', None)):
+                self._sp_update_legend()
+        if not getattr(w, 'pending', False):
+            w.pending = True
+            w.after(150, later)
 
     def _sp_open_matches(self):
         if not self.var_lib_on.get():
@@ -2821,10 +2854,11 @@ class HPLCManager:
         if self._lib_source == 'peaks':
             what = "apex (3 spectra) - background at the peak ends"
         else:
-            what = "picked spectra as shown (range, despike, smoothing)"
+            what = "picked spectra as shown (zoom, baseline, despike, smoothing)"
         lines = ["Spectrum   " + what]
         if rows:
-            lines.append("Range      %g-%g nm" % (rows[0][2][0], rows[0][2][-1]))
+            used = rows[0][1].get('lib_range') if self._lib_source == 'spectra' else None
+            lines.append("Range      %g-%g nm" % (used or (rows[0][2][0], rows[0][2][-1])))
             lines.append("Max shift  %g nm  (! = at the limit)" % rows[0][1]['library'][0]['max_shift']
                          if rows[0][1].get('library') else "Max shift  %s nm" % self.var_lib_shift.get())
         lines += ["Library    %d standards, %s" % (len(self._library), os.path.basename(self._library_folder or '')),
@@ -2858,6 +2892,8 @@ class HPLCManager:
     def _lib_plot(self, row, m):
         w = self._lib_win
         label, it, wl, y = row
+        if self._lib_source == 'spectra' and it.get('lib_range'):
+            wl, y = self.in_view(wl, y, it['lib_range'])      # the range that was compared
         w.ax.clear()
         w.ax.plot(wl, y, color='black', lw=1.2, label=label)
         if m is not None:
@@ -3013,6 +3049,110 @@ class HPLCManager:
                 w.ax.autoscale(enable=True)       # a new range: show all of it
                 w.canvas.draw_idle()
 
+    # ------------------------------------------------------------------ local baseline of picked spectra
+
+    @staticmethod
+    def local_bases(t, y, at, peaks=()):
+        """Times (t0, t1) of the local baseline around time `at` of a trace: the ends of the table peak that
+        contains it, else the feet of the maximum reached by going uphill from `at`."""
+        for p in peaks:
+            if p['start'] <= at <= p['end']:
+                return float(p['start']), float(p['end'])
+        ys = savgol_filter(y, 15, 2) if len(y) > 15 else np.asarray(y)
+        j = int(np.argmin(np.abs(t - at)))
+        last = len(ys) - 1
+        while True:                                   # climb to the top
+            step = max((i for i in (j - 1, j + 1) if 0 <= i <= last), key=lambda i: ys[i])
+            if ys[step] <= ys[j]:
+                break
+            j = step
+
+        def foot(i, d, reach=5):
+            # down to the valley, or to where the descent has flattened out: on a drifting baseline the
+            # signal keeps falling on one side of the peak and there is no valley to stop at
+            steepest = 0.0
+            while 0 <= i + d * reach <= last:
+                drop = ys[i] - ys[i + d * reach]
+                steepest = max(steepest, drop)
+                if drop <= 0.03 * steepest:
+                    break
+                i += d
+            return i
+        return float(t[foot(j, -1)]), float(t[foot(j, 1)])
+
+    @staticmethod
+    def baseline_spectrum(d, at, t0, t1, half=1):
+        """Background spectrum at time `at`: straight line in time between the spectra at t0 and t1 (mean of
+        2*half+1 each), held constant outside them."""
+        def mean_at(time):
+            i = int(np.argmin(np.abs(d['t'] - time)))
+            return d['S'][max(i - half, 0):i + half + 1].mean(axis=0)
+        b0, b1 = mean_at(t0), mean_at(t1)
+        f = 0.0 if t1 <= t0 else min(max((at - t0) / (t1 - t0), 0.0), 1.0)
+        return b0 + f * (b1 - b0)
+
+    def _sp_auto_bases(self, d, ds, at):
+        """Automatic baseline times of a spectrum picked at `at`, from the trace selected in the list if it
+        belongs to the dataset, else another trace of it, else the mean signal of the DAD."""
+        names = [n for n in self.chromatograms if self._trace_dataset(n) == ds]
+        selected = [n for n in self._selected() if n in names]
+        name = (selected or names or [None])[0]
+        if name is None:
+            return self.local_bases(d['t'], d['S'].mean(axis=1), at)
+        c = self.chromatograms[name]
+        return self.local_bases(c['df'].index.to_numpy(), c['df']['mAU'].to_numpy(), at, c.get('peaks', ()))
+
+    def _sp_baseline_times(self, k):
+        """(t0, t1) used for the picked spectrum `k`, None if the correction is off. A typed time replaces
+        the automatic pair: one field = that spectrum, two = the line between them. ValueError in words."""
+        if not hasattr(self, 'var_sp_bl_on') or not self.var_sp_bl_on.get():
+            return None
+        try:
+            typed = [float(v.get().strip().replace(',', '.'))
+                     for v in (self.var_sp_bl_0, self.var_sp_bl_1) if v.get().strip()]
+        except ValueError:
+            raise ValueError("Baseline times must be numbers (min).")
+        if typed:
+            return min(typed), max(typed)
+        return k.get('auto_bases')
+
+    def _sp_set_baselines(self):
+        """k['base'] (None = no correction) for every picked spectrum; returns the text of the info line."""
+        used, problem = [], None
+        for k in self._chosen_spectra:
+            k['base'] = k['base_times'] = None
+            d = self.spectra.get(k['dataset']) if hasattr(self, 'spectra') else None
+            try:
+                times = self._sp_baseline_times(k)
+            except ValueError as e:
+                times, problem = None, str(e)
+            if d is None or times is None:
+                continue
+            full = self.baseline_spectrum(d, k['t'], *times)
+            k['base'] = full[np.isin(d['wl'], k['wl'])]
+            k['base_times'] = times
+            used.append("%.2f: %.2f-%.2f" % ((k['t'],) + times))
+        return problem, "\n".join(used)
+
+    def _sp_build_baseline(self, parent):
+        """Local baseline box of the spectra window."""
+        if not hasattr(self, 'var_sp_bl_on'):
+            self.var_sp_bl_on = tk.BooleanVar(value=False)
+            self.var_sp_bl_0, self.var_sp_bl_1 = tk.StringVar(value=''), tk.StringVar(value='')
+        fr = tk.LabelFrame(parent, text="Local baseline")
+        fr.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(0, 4))
+        tk.Checkbutton(fr, text="Subtract", variable=self.var_sp_bl_on,
+                       command=self._sp_apply_smoothing).pack(anchor='w')
+        row = tk.Frame(fr)
+        row.pack(anchor='w', fill=tk.X)
+        tk.Label(row, text="At (min)", width=10, anchor='w').pack(side=tk.LEFT, padx=(4, 0))
+        tk.Entry(row, textvariable=self.var_sp_bl_0, width=6).pack(side=tk.LEFT)
+        tk.Entry(row, textvariable=self.var_sp_bl_1, width=6).pack(side=tk.LEFT, padx=(2, 0))
+        self._sp_bl_info = tk.Label(fr, text="Empty = peak ends", fg='grey30', justify='left', wraplength=180)
+        self._sp_bl_info.pack(anchor='w', padx=4, pady=(0, 2))
+        for var in (self.var_sp_bl_0, self.var_sp_bl_1):
+            self._sp_traces.append((var, var.trace_add('write', lambda *a: self._sp_apply_smoothing())))
+
     def _sp_despike_settings(self):
         """Keyword arguments of despike() if spike removal is on and the fields are valid, None if it is
         off; ValueError, in words, for invalid fields (empty From/To = no limit)."""
@@ -3043,6 +3183,9 @@ class HPLCManager:
         (if asked), then smoothed. Stores the replaced points in k['spikes'] and the description for the
         CSV header in k['smooth']."""
         y, tags = k['y_raw'], []
+        if k.get('base') is not None:
+            y = y - k['base']
+            tags.append('BL%.2f-%.2fmin' % k['base_times'])
         k['spikes'] = None
         if deuterium:
             y, flagged = self.correct_deuterium(k['wl'], y)
@@ -3078,6 +3221,10 @@ class HPLCManager:
         except ValueError as e:
             despike, ds_problem = None, str(e)
         d2 = self._sp_d2_on()
+        bl_problem, bl_used = self._sp_set_baselines()
+        info = getattr(self, '_sp_bl_info', None)
+        if info is not None and info.winfo_exists():
+            info.config(text=bl_problem or bl_used or "Empty = peak ends", fg='red3' if bl_problem else 'grey30')
         for k in self._chosen_spectra:
             self._sp_process(k, despike, (amount, method, poly), d2)
             k['line'].set_data(k['wl'], k['y'])      # x too: the range may have changed
@@ -3128,7 +3275,8 @@ class HPLCManager:
         for k in self._chosen_spectra:
             if k.get('visible', True) and k.get('spikes') is not None and k['spikes'].any():
                 xs.extend(k['wl'][k['spikes']])
-                ys.extend(k['y_raw'][k['spikes']])
+                base = k.get('base')
+                ys.extend((k['y_raw'] if base is None else k['y_raw'] - base)[k['spikes']])
         if xs:
             w.ax.plot(xs, ys, ls='none', marker='x', ms=6, color='red', gid='spikes')
             w.ax.legend(handles=visible_ones, loc='upper right')
@@ -3213,6 +3361,7 @@ class HPLCManager:
         raw = d['S'][k][idx].copy()
         chosen = {'dataset': self.var_sp_set.get(), 't': t, 'i': k, 'wl': d['wl'][idx].copy(), 'y_raw': raw,
                   'color': color, 'visible': True}     # 'i': row of the DAD cube, to cut it again
+        chosen['auto_bases'] = self._sp_auto_bases(d, chosen['dataset'], t)
         try:
             despike = self._sp_despike_settings()
         except ValueError:
