@@ -28,7 +28,7 @@ checked before publishing.
 
 Single file `HPLCManager.pyw`, one class `HPLCManager` (Tkinter + matplotlib), 3-pane `tk.PanedWindow` like
 LabSpectrumManager (each pane given an explicit `width` and `stretch`: left table 400 px fixed, centre plot
-elastic, right panel 400 px fixed): data table (left), plot with toolbar and cursor readout (centre), scrollable
+elastic, right panel 540 px, resizable by its divider: the Library column of the peak table takes the rest of the width): data table (left), plot with toolbar and cursor readout (centre), scrollable
 right panel (`self.f_right_inner`: chromatogram list, metadata, tool buttons, tool panel in `self.f_tool_host`).
 
 **Data model.** `self.chromatograms = {name: {'df': DataFrame (index = time in min, column 'mAU'), 'info': {...},
@@ -86,7 +86,7 @@ data, not to be published; the Drive mirror copies it), the default when `APP_CO
 subfolders, the first subfolder under the library folder is the standard's `class` ('' = file directly in it), carried
 into the candidates (`match_spectrum`, `_lib_candidates`) and shown as the *Class* column of the matches window and as
 counts per class in the Library box (`library_classes`); folders named in `LIB_SKIP_FOLDERS` (`77 K`) are skipped at
-any depth. Subfolders now: `carotenoids/`, `tocopherols/`, `phenolic acids/` (empty). `carotenoids/` holds all 121
+any depth. Subfolders now: `carotenoids/`, `tocopherols/`, `phenolic acids/` (5 standards) and `flavonoids/` (rutin, Francesco 2026-12-15). The `LTS_*` phenolic files are peak spectra from the polyphenol calibration runs on the lab's own DAD (raw data deleted 2026-12-15, archived outside the repo in Francesco's OneDrive `Ricerca Lecce/Polifenoli HPLC/Rette calibrazione 2024`, 2024-07-23/25, 0.1 mg/mL runs, unsaturated): apex minus the line at the peak ends, D2 corrected, 220-450 nm, normalised to 1 at the maximum over 230-400 nm. Tannic acid was left out (a hump of many species, not one peak); the 1 mg/mL runs saturate and the retention times of the 07-23 sequence differ from the later ones. `carotenoids/` holds all 121
 PhotochemCAD carotenoid absorption spectra (downloaded
 2026-12-10 from `photochemcad.com/downloads/databases/carotenoids/<ID>/<ID>.absorption.txt`, one request every 4 s,
 names `<ID>_<slug>.txt`): 94 at room temperature, 27 at 77 K in `carotenoids/77 K`, not read (sharper bands);
@@ -103,12 +103,17 @@ runs): `LTS_lutein-std_C30.txt` (main peak 15.49 min, maxima 444/472, = Photoche
 minus the line between the spectra 0.15 min before and after, D2 corrected, 220-700 nm, normalised to 1 at the
 maximum over 350-600 nm.
 `read_standard_file()` (header line optional, tab/;/,/space, several columns, rows sorted), `load_library(folder)`,
-`match_spectrum(wl, y, standards, max_shift, step=1)` (match % = 100 x r^2 over the common points, >=
-`LIB_MIN_POINTS`; shift scanned; `np.polyfit` scale/offset for the overlay). Each compared item (picked spectrum `k` or
+`match_spectrum(wl, y, standards, max_shift, step=1)` (match % = 100 x r^2 over the common points where the spectrum or the
+standard is above `LIB_BAND_FRACTION` (5%) of its own range, `_signal_band`, >= `LIB_MIN_POINTS` (Francesco 2026-12-16: over a
+wide common range the flat stretches outside the bands agree for any pair and inflated r^2; on the 94 PhotochemCAD carotenoids,
+300-800 nm, pairs >= 99% went from 163 to 120 and >= 90% from 961 to 790; some pairs stay ~100% because the chromophores are
+the same, e.g. beta-carotene and zeaxanthin 99.98%, so compare the band maxima as well); shift scanned; `np.polyfit` scale/offset for the overlay). Each compared item (picked spectrum `k` or
 peak `p`) keeps `item['library']` = the `LIB_TOP_N` (10) candidates from `_lib_candidates()` ({name, match, shift,
 scale, offset, max_shift}; None = too weak, [] = no overlap) and `item['library_choice']` = the name chosen by hand
 (None = automatic); `lib_assigned(item)` gives the choice if still among the candidates, else rank 1. UI
-`_sp_build_library()` (folder in `APP_CONFIG` `~/.hplcmanager.json`, key `library`; `var_lib_on`, `var_lib_shift`
+`_sp_build_library()` and, in the Peaks panel above the table (Francesco 2026-12-15: the choice must be possible from
+the main window and shared both ways), a *Library folder...* button with `_pk_lib_info`; both call `_choose_library`, and
+`_lib_show_info` updates both labels (folder in `APP_CONFIG` `~/.hplcmanager.json`, key `library`; `var_lib_on`, `var_lib_shift`
 traced in `_sp_traces`; *Matches...*), `_sp_identify(w)` called by `_sp_update_legend` (dashed `gid='libmatch'` line of
 the assigned standard via `_lib_curve`). **Matches window** (Francesco 2026-12-10: candidates in a popup, choosable by
 hand, a dry report instead of text under the plot): `open_library_matches(source, trace, focus)` ('peaks' or
@@ -127,6 +132,35 @@ group deconvolved, 94 standards): 16.258 canthaxanthin (MeOH) 100.0, astaxanthin
 (HPLC) 99.9; 16.473 bixin 98.7 (a mixture); the 14.2 min disturbance 65 (not a carotenoid). Tested once in the real
 window (Identify, choice by hand reaching the peak table, Matches... from the spectra window). Not yet: export of the
 match spectra. Tests: `tests/test_library.py` (no window). Tests: `tests/test_spectra_range.py` (no window).
+***`.dad.xz` DAD matrices** (Francesco, 2026-12-15): `read_dad_xz` / `_load_dad_xz`, opened from *Open Signal* or by
+drop, no .D folder: `np.savez` of `time_min`, `wavelength_nm`, `delta_time_uAU` (int32, 0.001 mAU, differences between
+consecutive spectra), lzma-compressed. Used to keep the polyphenol calibration runs (archive in his OneDrive, with
+`leggi_dad.py`). Trace at 280 nm, no ChemStation metadata. Test: `tests/test_dad_xz.py`.
+
+**Compressed `.D` folders** (Francesco, 2026-12-15: compress the original `.D`, then delete it, with the option to restore it
+for the Agilent software): File > *Compress .D folder...* (`compress_folder_dialog` -> `compress_d_folder`) and *Restore .D
+folder from archive...* (`restore_folder_dialog` -> `restore_d_folder`), core without Tk. One zip with the folder inside,
+entries `ZIP_DEFLATED` (Francesco: the zip must open in Explorer, so no `ZIP_LZMA`) or `ZIP_STORED`, modification times kept (zip
+resolution 2 s); a `.uv` file goes in as `<name>.uv.uvz` (`uv_to_stream`, stored) and a file over 100 kB that lzma packs to
+less than 70% of deflate (the LCDIAG register: 6.95 MB -> 0.26 MB vs 1.71 MB) as `<name>.hplcxz` (lzma blob, stored); a file
+already named like either suffix is refused; the spectra as int32 differences along time, record headers (including the 8 undecoded bytes) and the
+tail kept as they are, `np.savez` + lzma. **Lossless by construction**: every record is encoded again (`_uv_record_values`:
+int16 differences, 0x8000 + int32 where a difference does not fit, the instrument's own rule, so the encoder is tested against
+the files) and compared with the original, the whole stream is decoded again and compared; anything not identical is stored
+as an ordinary file. The dialog then restores the archive into a temporary folder and compares all files (`compare_folders`);
+the archive is removed if anything differs, and only after a clean check it asks (default No) whether to delete the original
+folder. `restore_d_folder` never overwrites an existing folder, refuses paths leaving the target and removes what it
+wrote if it fails. Real runs: LTS 01.11 folder 13.87 -> 2.98 MB (21%), A.10 folder 6.61 -> 2.77 MB (42%); a plain deflate zip made by hand 7.02 and 4.54 MB, which `restore_d_folder` also restores, both verified byte for
+byte; compress takes ~15 s (lzma), restore ~1 s. Not verified: opening a restored folder in ChemStation itself (only the
+byte-for-byte identity with the original, and that HPLCManager reads the same), other revisions' `.uv` files (other versions are
+stored plainly), folders over a few hundred MB (each file is read into memory). Tests: `tests/test_d_archive.py` (synthetic
+`.uv` written by an independent encoder, absolute values, version 131, refusals; no window). Tried once with the real window
+and the dialogs answered by script (compress, delete the copy, restore). Opening: `process_file` sends a `.zip` to `_open_archive`
+(`restore_d_folder` into `tempfile.mkdtemp`, kept in `self._temp_dirs`, removed by `on_exit`, then `process_file(folder)`); File >
+*Open compressed .D folder (.zip)...* (`load_archive_dialog`), the *Open signal* filter, drop and argv all reach it. Tried in the real
+window on the program's archive and on a plain zip made by hand: 6 traces and the spectra identical to opening the folder, temp
+folders gone after exit. Metadata `Source` shows the temporary path.
+
 **Matching range and local baseline** (Francesco, 2026-12-14): picked spectra are compared over what the spectra
 plot shows (`_sp_view_range`: the x limits once zoomed or panned, else everything picked; `in_view`; `xlim_changed`
 -> `_sp_view_changed`, deferred 150 ms; the range used is `k['lib_range']`, shown in the matches report). He rejected
@@ -173,6 +207,23 @@ integrator is not replicated. Also Smoothing, Trim, Normalize (each derived trac
 from `signal_description()`: `estr` for traces extracted here, else the `Sig=.. Ref=..` of `info['Signal']` (derived
 traces keep it), '-' for a CSV trace. Tests in `tests/test_quantify.py`.
 
+**Automatic deconvolution** (Francesco 2026-12-15, checkbox `var_pk_autodc` *Deconvolve overlapping peaks*, off at every
+start, in the Peaks panel next to the prominence fields): `_pk_apply` now calls the static `integrate_peaks` (the old
+valley-to-valley loop, moved out unchanged) and, if ticked, `deconvolve_groups`: `unresolved_groups` links neighbouring
+peaks (`pb.start - pa.end <= 3 dt`) when the lowest point between the apexes is above the line from `pa.start` to
+`pb.end` by `DECONV_AUTO_VALLEY` (10%) of the smaller height above that line; each group goes to `deconvolve` with
+`n_peaks = number of peaks detected` (a free count fitted 5 components to 2 peaks in the gradient wash), then with one more,
+which is taken if its rms is <= `DECONV_AUTO_GAIN` (0.5) x the first and every component holds >= `DECONV_AUTO_MIN_SHARE`
+(5%) of the area (hidden shoulder; Francesco saw the 30 min group of the mixture was a triplet: 2 components R² 0.9963 rms
+10, 3 components R² 0.9998 rms 2.1; the gradient-wash group goes 0.568 -> 0.485 and stays at 2), on its extent + half
+of it each side, clipped to the neighbouring peaks; accepted only if R² >= `DECONV_AUTO_MIN_R2` (0.99), else the
+integration stays; `_redraw` also draws the sum of the components of every deconvolved group (red, 'Sum of components'); `auto_deconv_report` fills `lbl_deconv`. Thresholds are first guesses from one real doublet
+(30.6/31.2 min of a calibration mixture, 280 nm, 2 components, R² 0.9963; valley-to-valley gave -1923 and 2784 mAU*s,
+the fit 13 319 and 11 808; both components matched caffeic acid 100%, so probably one overloaded peak) and the tannic
+acid run (many groups, most rejected at 0.89-0.98). Tests: `tests/test_auto_deconvolution.py` (synthetic, no window).
+Known, not touched: `integrate_peaks` raises IndexError (`base[i - l]`) on traces sampled so coarsely that a peak has
+1-2 points; real traces (0.0067 min) are fine.
+
 **Deconvolution** (`_build_deconvolution_panel`, `_pk_deconvolve`, classmethod `deconvolve(t, y, t0, t1,
 n_peaks=None, shape='emg')`, static `peak_component(t, fit)`; `DECONV_SHAPES`): asked by Francesco because the
 valley-to-valley baselines of `_pk_apply` lose most of an unresolved group (a real LTS run outside the repository,
@@ -185,6 +236,8 @@ extra components where the smoothed residual is largest; `least_squares` with bo
 `Deconvolved EMG/Gaussian`. On that group 5 EMG: areas 129.7 / 110.6 / 36.4 / 23.4 / 7.3, rms 0.053 mAU, R² 0.9998,
 tau 0.066 min; Gaussians fit worse (rms 0.10) and split the first peak. Never compared with standards of known
 amount. Tests: `tests/test_deconvolution.py` (synthetic EMG groups, no window). Tried once in the real window.
+
+Selecting rows of the peak table fills their area in gold on the chromatogram (`_pk_highlight`, gid `pkhl`, drawn again at the end of `_redraw`, kept out of saved figures by `_clean_copy`; zoom untouched). Tried once in the real window (a deconvolution component and two isolated peaks).
 
 **Concentration** (`quantify`, static: Beer-Lambert integrated over the peak, flow x area / (eps x path)): fields
 under the peak table (`_build_quant_panel`), applied to the peaks selected in that table (`_pk_quantify`); the

@@ -57,14 +57,33 @@ spikes are. In the spectra window a list on the right lets you untick a spectrum
 (its dashed line and the CSV export follow) or remove it with the cross. A time-wavelength map is also
 available.
 
+**Compact DAD matrices (`.dad.xz`).** A full DAD matrix can be stored as an lzma-compressed file (0.001 mAU
+resolution, spectra as differences in time: about 1.3 MB instead of 5.9 MB for a 90 min run). *Open Signal...* and
+drag and drop open it like a `.uv`: the spectra are loaded and a trace at 280 nm is extracted to start from. The format is
+written by an external script, not by the program.
+
+**Compressing a `.D` folder.** A compressed folder opens directly: *File > Open compressed .D folder (.zip)...*, *Open signal*, drag and drop or the command line take a `.zip` like the `.D` folder itself (it is unpacked into a temporary folder, deleted when the program closes). *File > Compress .D folder...* packs a whole ChemStation folder into one ordinary zip archive
+(deflate and stored entries only, so Windows Explorer and any zip tool open it) and *File > Restore .D folder from archive...* unpacks it again into a folder that ChemStation reads as the original:
+every file comes back byte for byte, with its modification time (to 2 s). The `.uv` file, which is most of the size,
+is stored in a reversible compact form (the spectra as their change from one spectrum to the next); if a `.uv` file cannot
+be reproduced exactly it is stored as an ordinary file. After packing, the program unpacks the archive into a temporary
+folder and compares it with the original file by file; only if everything is identical does it offer to delete the original
+folder (the answer is *No* unless chosen, and the deletion cannot be undone). Two real runs: 13.9 MB became 3.0 MB (21%) and
+6.6 MB became 2.8 MB (42%); the lossy `.dad.xz` of the DAD matrix alone is smaller still, but it cannot rebuild the folder.
+Two entries are not ordinary files inside the zip: the `.uv` file (`.uvz`) and, when lzma packs it much better than deflate, a
+large register file (`.hplcxz`); extracting the zip by hand gives those two as they are, and only the restore function
+turns them back into files ChemStation can read. A zip made by hand with Explorer or 7-Zip (plain deflate, 7.0 MB and 4.5 MB for
+the two runs above) is also restored correctly by the program, with no compaction and no check.
+
 **Local baseline and matching range.** Tick *Subtract* in the *Local baseline* box of the spectra window to remove
 from each picked spectrum the background under its peak: a straight line in time between the spectra at the two feet
 of the peak (found on the chromatogram, or taken from the peak table), or between the times typed in *At (min)* (one
 time = that spectrum). The times used are listed in the box and written in the CSV header. The library comparison of
 picked spectra covers what the plot shows: zooming or panning compares again over the visible wavelengths.
 
-**Identification with a library of standard spectra.** The *Library* box of the spectra window takes a folder of
-standard spectra (*Library folder...*, remembered in `~/.hplcmanager.json`; without a choice, the folder
+**Identification with a library of standard spectra.** The *Library* box of the spectra window and the *Peaks* panel of
+the main window (button *Library folder...*, with the folder in use shown beside it) share the same library: choosing the
+folder in either changes both. The folder holds the standard spectra ( remembered in `~/.hplcmanager.json`; without a choice, the folder
 `spectral library` beside the program, if present: it is not in the repository, since the spectra of public databases
 such as PhotochemCAD are not ours to redistribute): every `.txt` or `.csv` table in it, with
 the wavelength in the first column and one spectrum per further column, separated by tab, `;`, `,` or spaces, after
@@ -109,6 +128,9 @@ mixture.
 ChemStation reported, for comparison. The top of the panel names the trace the table belongs to and its
 wavelength, bandwidth and reference. Also Smoothing (Savitzky-Golay), Trim, Normalize.
 
+Selecting a row of the peak table fills the area of that peak in gold on the chromatogram (several rows: all of
+them), so the integrated region can be seen at once; the zoom is not changed and the fill is left out of saved figures.
+
 **Deconvolution of overlapping peaks.** *Detect & integrate* draws each peak's baseline between the two minima
 beside it: in a group of peaks that are not resolved, those minima sit high on the neighbouring peaks and most of
 the area is lost (on a 475 nm group of five peaks in a real run, 98 of 307 mAU*s). In the *Deconvolution* box of the
@@ -123,6 +145,19 @@ reports the residual (rms and R²) and the group area. On that group, 5 EMG comp
 0.05 mAU (R² 0.9998) and add up to the whole area; Gaussians fit worse and split the first peak into two. The
 areas of components that overlap strongly depend on the chosen shape and count: they are an estimate, not a
 measurement, and a broad component may hide two compounds (the spectra across it tell).
+
+The box *Deconvolve overlapping peaks* (off at every start) does this without typing the interval: after *Detect &
+integrate*, two neighbouring peaks are taken as one group when the lowest point between them stays above the line
+joining the bases of the pair by at least 10% of the smaller peak's height. Each group is fitted on its own, with an interval wider than the group by half
+its extent on each side (never into the next peak): first one component per detected peak, then one more, which is kept
+if the residual falls to half or less and no component holds less than 5% of the group's area (a peak hidden in a
+shoulder has no maximum of its own, so detection misses it). The result is kept only if its R² is at least 0.99;
+otherwise the valley-to-valley integration stays and the label under the box says so. The sum of the components of
+each group is drawn as a red line over the trace (*Sum of components*). On the unresolved group at 30.5-31.2 min of a
+calibration mixture, valley to valley gave a negative area for the first peak and 2784 mAU*s for the second; two
+detected maxima give 13 319 and 11 808 mAU*s (R² 0.9963), and the hidden third peak raises R² to 0.9998 with 5625,
+9188 and 10 130 mAU*s. All three have the spectrum of caffeic acid, so they may be one compound with a distorted
+peak (overload): then only their sum means anything, and a split shape is not a proof of several compounds.
 
 **Concentration from the molar absorption coefficient.** Select one or more peaks in the table, enter
 epsilon (L/mol/cm) and, optionally, the molar mass: the amount is *n = flow x area / (epsilon x cell

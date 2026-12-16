@@ -117,6 +117,20 @@ class TestMatch(unittest.TestCase):
         self.assertEqual(len(res), 3)
         self.assertTrue(all(a['match'] >= b['match'] for a, b in zip(res, res[1:])))
 
+    def test_flat_stretches_outside_the_band_do_not_inflate_the_match(self):
+        wl = np.arange(200.0, 901.0, 1.0)
+        std = [{'name': 'B', 'wl': wl, 'y': band(wl, 470)}]
+        y = band(wl, 450)                                # a band 20 nm away, both flat elsewhere
+        keep = H.LIB_BAND_FRACTION
+        try:
+            H.LIB_BAND_FRACTION = 0.0                    # every point counts: the old behaviour
+            old = H.match_spectrum(wl, y, std, max_shift=0)[0]['match']
+        finally:
+            H.LIB_BAND_FRACTION = keep
+        new = H.match_spectrum(wl, y, std, max_shift=0)[0]['match']
+        self.assertGreater(old, 60)                      # 69 over the whole range
+        self.assertLess(new, 45)                         # 38 over the bands only
+
     def test_too_little_overlap_is_left_out(self):
         short = [{'name': 'UV only', 'wl': np.arange(250.0, 380.0), 'y': np.linspace(0, 1, 130)}]
         self.assertEqual(H.match_spectrum(self.wl, band(self.wl, 470), short), [])
@@ -209,3 +223,33 @@ class TestPeaks(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class _FakeLabel:
+    def __init__(self):
+        self.text = None
+
+    def winfo_exists(self):
+        return True
+
+    def config(self, text):
+        self.text = text
+
+
+class TestLibraryInfoLabels(unittest.TestCase):
+    def test_both_labels_show_the_same_library(self):
+        app = H.__new__(H)
+        app._library_folder = os.path.join('x', 'spectral library')
+        app._library = [{'class': 'carotenoids'}] * 3 + [{'class': 'phenolic acids'}]
+        app._lib_info, app._pk_lib_info = _FakeLabel(), _FakeLabel()
+        app._lib_show_info()
+        self.assertIn('4 standards in spectral library', app._lib_info.text)
+        self.assertIn('carotenoids: 3', app._lib_info.text)
+        self.assertEqual(app._pk_lib_info.text, 'Current library: spectral library (4 standards)')
+
+    def test_no_library(self):
+        app = H.__new__(H)
+        app._library_folder = None
+        app._pk_lib_info = _FakeLabel()
+        app._lib_show_info()
+        self.assertEqual(app._pk_lib_info.text, 'Current library: none')

@@ -1,13 +1,20 @@
 """HPLCManager: viewer and analysis tool for HPLC chromatograms (Agilent ChemStation)."""
 import csv
 import gzip
+import io
+import lzma
 import os
 import pickle
 import re
+import shutil
 import struct
 import sys
+import tempfile
+import time
 import tkinter as tk
 import traceback
+import zipfile
+import zlib
 from tkinter import ttk, filedialog, messagebox
 
 import numpy as np
@@ -158,6 +165,7 @@ class HPLCManager:
             self.root.after(400, lambda: self._offer_plotstylekit(PSK_PROBLEM))
         self.chromatograms = {}
         self._dirty = False
+        self._temp_dirs = []         # folders unpacked from compressed .D archives, deleted at exit
         self._cursor_artists = []
         self._tool_frame = None
         self.var_cs_peaks = tk.BooleanVar(value=True)
@@ -177,7 +185,8 @@ class HPLCManager:
 
         self._build_menu()
 
-        self.paned = tk.PanedWindow(root, orient=tk.HORIZONTAL, sashrelief=tk.RAISED, sashwidth=4)
+        self.paned = tk.PanedWindow(root, orient=tk.HORIZONTAL, sashrelief=tk.RAISED, sashwidth=7,
+                                    sashcursor='sb_h_double_arrow')
         self.paned.pack(fill=tk.BOTH, expand=True)
 
         # --- left panel: data table ---
@@ -212,7 +221,7 @@ class HPLCManager:
         self.paned.add(self.f_plot, width=700, minsize=300, stretch='always')
 
         # --- right panel: scrollable, everything inside self.f_right_inner ---
-        self.f_right = tk.Frame(self.paned, width=400)
+        self.f_right = tk.Frame(self.paned, width=540)
         self.right_canvas = tk.Canvas(self.f_right, highlightthickness=0)
         rs = ttk.Scrollbar(self.f_right, orient='vertical', command=self.right_canvas.yview)
         self.right_canvas.configure(yscrollcommand=rs.set)
@@ -227,7 +236,7 @@ class HPLCManager:
         self.right_canvas.bind('<Enter>', lambda e: self.right_canvas.bind_all(
             '<MouseWheel>', lambda ev: self.right_canvas.yview_scroll(int(-ev.delta / 120), 'units')))
         self.right_canvas.bind('<Leave>', lambda e: self.right_canvas.unbind_all('<MouseWheel>'))
-        self.paned.add(self.f_right, width=400, minsize=300, stretch='never')
+        self.paned.add(self.f_right, width=540, minsize=300, stretch='never')
         self._build_right_panel()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
@@ -244,9 +253,13 @@ class HPLCManager:
         self.menu_bar = tk.Menu(self.root)
         m = tk.Menu(self.menu_bar, tearoff=0)
         m.add_command(label="Open ChemStation folder (.D)...", command=self.load_folder_dialog)
+        m.add_command(label="Open compressed .D folder (.zip)...", command=self.load_archive_dialog)
         m.add_command(label="Open signal file (.ch)...", command=self.load_file_dialog)
         m.add_checkbutton(label="Also load recorded channels (.ch) from .D folders",
                           variable=self.var_include_ch)
+        m.add_separator()
+        m.add_command(label="Compress .D folder...", command=self.compress_folder_dialog)
+        m.add_command(label="Restore .D folder from archive...", command=self.restore_folder_dialog)
         m.add_separator()
         m.add_command(label="Open Session...", command=self.open_session)
         m.add_command(label="Save Session...", command=self.save_session)
@@ -908,6 +921,267 @@ class HPLCManager:
         self._merge_metadata(info, folder)
         self.spectra[base] = {'t': t, 'wl': wl, 'S': S, 'info': info}
 
+    # ------------------------------------------------------------------ compressed .D folders
+    UVZ_SUFFIX = '.uvz'            # a .uv file inside an archive, in its compact reversible form
+    XZ_SUFFIX = '.hplcxz'          # a large file inside an archive that lzma packs much better than deflate does
+    XZ_MIN_SIZE, XZ_GAIN = 100000, 0.7
+
+    @staticmethod
+    def _uv_start(b):
+        """Offset of the first spectrum record of a .uv file (0x200 in version 31, 0x1000 in 131), None otherwise."""
+        if b[0:4] == b'\x03131':
+            return 0x1000
+        if b[0:3] == b'\x0231':
+            return 0x200
+        return None
+
+    @staticmethod
+    def _uv_record_values(v):
+        """Value bytes of one spectrum record as the instrument writes them: int16 differences from the previous value
+        (the first from 0), or 0x8000 + int32 absolute value where a difference does not fit."""
+        d = np.diff(v, prepend=0)
+        if not ((d > 32767) | (d < -32767)).any():
+            return d.astype('<i2').tobytes()
+        out, prev = bytearray(), 0
+        for x in v.tolist():
+            if -32767 <= x - prev <= 32767:
+                out += struct.pack('<h', x - prev)
+            else:
+                out += b'\x00\x80' + struct.pack('<i', x)
+            prev = x
+        return bytes(out)
+
+    @classmethod
+    def uv_to_stream(cls, b):
+        """Compact form of a .uv file that gives back exactly the same bytes, or None if that cannot be guaranteed.
+        The spectra are kept as their change from one spectrum to the next (smaller than the change along the
+        wavelengths, and it compresses far better); the headers of the file and of every record and the tail are kept
+        as they are. Every record is encoded again and compared with the original, and the whole stream is decoded
+        again at the end: a file that does not come back identical is not converted."""
+        start = cls._uv_start(b)
+        if start is None:
+            return None
+        s, hdrs, rows, n_wl = start, [], [], None
+        while s + 22 <= len(b):
+            kind, length, _ms = struct.unpack('<HHI', b[s:s + 8])
+            if kind != 0x43 or length < 22 or s + length > len(b):
+                break
+            w0, w1, st = struct.unpack('<HHH', b[s + 8:s + 14])
+            if st == 0:
+                break
+            n = (w1 - w0) // st + 1
+            if n_wl is None:
+                n_wl = n
+            elif n != n_wl:
+                break
+            data = b[s + 22:s + length]
+            if len(data) == 2 * n:
+                v = np.cumsum(np.frombuffer(data, dtype='<i2').astype(np.int64))
+            else:
+                v, val, o = np.empty(n, dtype=np.int64), 0, 0
+                try:
+                    for k in range(n):
+                        if data[o:o + 2] == b'\x00\x80':
+                            val = struct.unpack('<i', data[o + 2:o + 6])[0]
+                            o += 6
+                        else:
+                            val += struct.unpack('<h', data[o:o + 2])[0]
+                            o += 2
+                        v[k] = val
+                except struct.error:
+                    return None
+            if cls._uv_record_values(v) != data:
+                return None
+            hdrs.append(np.frombuffer(b[s:s + 22], dtype=np.uint8))
+            rows.append(v)
+            s += length
+        if not rows:
+            return None
+        V = np.array(rows, dtype=np.int64)
+        dv = np.diff(V, axis=0, prepend=np.zeros((1, V.shape[1]), dtype=np.int64))
+        if np.abs(dv).max() > 2 ** 31 - 1:
+            return None
+        buf = io.BytesIO()
+        np.savez(buf, head=np.frombuffer(b[:start], dtype=np.uint8), hdr=np.array(hdrs), dv=dv.astype('<i4'),
+                 tail=np.frombuffer(b[s:], dtype=np.uint8))
+        packed = lzma.compress(buf.getvalue(), preset=9)
+        return packed if cls.stream_to_uv(packed) == b else None
+
+    @classmethod
+    def stream_to_uv(cls, packed):
+        """The .uv file bytes from the compact form made by `uv_to_stream`."""
+        z = np.load(io.BytesIO(lzma.decompress(packed)))
+        V = np.cumsum(z['dv'].astype(np.int64), axis=0)
+        hdr = z['hdr']
+        out = bytearray(z['head'].tobytes())
+        for i in range(len(V)):
+            out += hdr[i].tobytes() + cls._uv_record_values(V[i])
+        out += z['tail'].tobytes()
+        return bytes(out)
+
+    @staticmethod
+    def _zip_date(path):
+        return (max(time.localtime(os.path.getmtime(path))[0], 1980),) + time.localtime(os.path.getmtime(path))[1:6]
+
+    @staticmethod
+    def compare_folders(a, b):
+        """Relative paths that differ between folders `a` and `b`: missing on either side or with other content."""
+        def listing(root):
+            found = {}
+            for r, _dirs, files in os.walk(root):
+                for f in files:
+                    p = os.path.join(r, f)
+                    found[os.path.relpath(p, root)] = p
+            return found
+        fa, fb = listing(a), listing(b)
+        different = sorted(set(fa) ^ set(fb))
+        for rel in sorted(set(fa) & set(fb)):
+            if os.path.getsize(fa[rel]) != os.path.getsize(fb[rel]):
+                different.append(rel)
+                continue
+            with open(fa[rel], 'rb') as x, open(fb[rel], 'rb') as y:
+                if x.read() != y.read():
+                    different.append(rel)
+        return different
+
+    @classmethod
+    def compress_d_folder(cls, folder, zip_path, progress=None):
+        """Packs a ChemStation .D folder into one ordinary zip (deflate, which Windows Explorer opens too) that `restore_d_folder` turns back into the same folder,
+        file for file and byte for byte, so ChemStation can open it again. A .uv file goes in its compact form
+        (`uv_to_stream`) when that is reproducible, else as an ordinary file. The archive is then unpacked into a
+        temporary folder and compared with the original: the report says whether every file came back identical.
+        `progress(text, done, total)` is called as it goes. Returns the report (dict)."""
+        folder = os.path.abspath(folder)
+        parent, name = os.path.dirname(folder), os.path.basename(folder)
+        entries = []
+        for r, dirs, files in os.walk(folder):
+            rel = os.path.relpath(r, parent).replace(os.sep, '/')
+            if not files and not dirs:
+                entries.append((r, rel + '/'))
+            entries += [(os.path.join(r, f), rel + '/' + f) for f in sorted(files)]
+        report = {'name': name, 'files': 0, 'raw': 0, 'packed': 0, 'uv_compact': [], 'uv_plain': [], 'xz': [],
+                  'verified': False, 'differences': []}
+        with zipfile.ZipFile(zip_path, 'w') as z:
+            for k, (path, arc) in enumerate(entries):
+                if progress:
+                    progress("Compressing " + arc, k, len(entries))
+                zi = zipfile.ZipInfo(arc, date_time=cls._zip_date(path))
+                if arc.endswith('/'):
+                    z.writestr(zi, b'')
+                    continue
+                with open(path, 'rb') as f:
+                    data = f.read()
+                report['files'] += 1
+                report['raw'] += len(data)
+                if arc.lower().endswith((cls.UVZ_SUFFIX, cls.XZ_SUFFIX)):
+                    raise ValueError("Cannot compress a file named like an archive entry: " + arc)
+                if arc.lower().endswith('.uv'):
+                    packed = cls.uv_to_stream(data)
+                    if packed is not None:
+                        zi.filename = arc + cls.UVZ_SUFFIX
+                        zi.compress_type = zipfile.ZIP_STORED          # already lzma-compressed
+                        z.writestr(zi, packed)
+                        report['uv_compact'].append(arc)
+                        continue
+                    report['uv_plain'].append(arc)
+                # the entries are deflate, the method every zip reader (Windows Explorer included) opens; a large file
+                # that lzma packs much better (the instrument's long, repetitive diagnostics register) goes in as an
+                # lzma blob, stored, which only `restore_d_folder` (or 7-Zip, then lzma) turns back into the file
+                deflated = zlib.compress(data, 9) if len(data) >= cls.XZ_MIN_SIZE else None
+                if deflated is not None:
+                    xz = lzma.compress(data, preset=9)
+                    if len(xz) < cls.XZ_GAIN * len(deflated):
+                        zi.filename = arc + cls.XZ_SUFFIX
+                        zi.compress_type = zipfile.ZIP_STORED
+                        z.writestr(zi, xz)
+                        report['xz'].append(arc)
+                        continue
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(zi, data, compresslevel=9)
+        report['packed'] = os.path.getsize(zip_path)
+        if progress:
+            progress("Checking that the archive restores the folder exactly", len(entries), len(entries))
+        tmp = tempfile.mkdtemp(prefix='hplc_check_')
+        try:
+            restored = cls.restore_d_folder(zip_path, tmp)
+            report['differences'] = cls.compare_folders(folder, restored)
+            report['verified'] = not report['differences']
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return report
+
+    @classmethod
+    def restore_d_folder(cls, zip_path, dest_parent, progress=None):
+        """Unpacks an archive made by `compress_d_folder` into `dest_parent`; returns the folder created. An existing
+        folder of the same name is never overwritten (FileExistsError)."""
+        with zipfile.ZipFile(zip_path) as z:
+            infos = z.infolist()
+            tops = {i.filename.split('/')[0] for i in infos}
+            if len(tops) != 1:
+                raise ValueError("Not a compressed .D folder: the archive does not hold a single folder.")
+            target = os.path.normpath(os.path.join(dest_parent, tops.pop()))
+            if os.path.exists(target):
+                raise FileExistsError(target)
+            bad = z.testzip()
+            if bad:
+                raise ValueError("Damaged archive: %s" % bad)
+            try:
+                for k, info in enumerate(infos):
+                    out = os.path.normpath(os.path.join(dest_parent, *info.filename.split('/')))
+                    if out != target and not out.startswith(target + os.sep):
+                        raise ValueError("Unsafe path in the archive: %s" % info.filename)
+                    if progress:
+                        progress("Restoring " + info.filename, k, len(infos))
+                    if info.filename.endswith('/'):
+                        os.makedirs(out, exist_ok=True)
+                        continue
+                    data = z.read(info)
+                    if out.lower().endswith(cls.UVZ_SUFFIX):
+                        data, out = cls.stream_to_uv(data), out[:-len(cls.UVZ_SUFFIX)]
+                    elif out.lower().endswith(cls.XZ_SUFFIX):
+                        data, out = lzma.decompress(data), out[:-len(cls.XZ_SUFFIX)]
+                    os.makedirs(os.path.dirname(out), exist_ok=True)
+                    with open(out, 'wb') as f:
+                        f.write(data)
+                    stamp = time.mktime(info.date_time + (0, 0, -1))
+                    os.utime(out, (stamp, stamp))
+            except Exception:
+                shutil.rmtree(target, ignore_errors=True)       # nothing half-restored is left behind
+                raise
+        return target
+
+    @staticmethod
+    def read_dad_xz(path):
+        """DAD matrix stored as <run>.dad.xz (the compact archive format of the polyphenol calibration runs):
+        an lzma-compressed .npz with time_min, wavelength_nm and delta_time_uAU, the spectra in 0.001 mAU as
+        differences between consecutive spectra. Returns (time_min, wavelengths_nm, S in mAU, info)."""
+        with lzma.open(path, 'rb') as f:
+            z = np.load(io.BytesIO(f.read()))
+        S = np.cumsum(z['delta_time_uAU'], axis=0, dtype=np.int64) / 1000.0
+        t, wl = np.asarray(z['time_min'], dtype=float), np.asarray(z['wavelength_nm'], dtype=float)
+        return t, wl, S, {'Source': path, 'Type': 'DAD matrix (.dad.xz)',
+                          'Spectra': '%d spectra, %.0f-%.0f nm, step %.1f nm' % (len(t), wl[0], wl[-1], wl[1] - wl[0])}
+
+    def _load_dad_xz(self, path):
+        """Open a .dad.xz matrix like the .uv of a .D folder: the matrix goes to the spectra and one trace
+        is extracted at 280 nm (4 nm band, no reference) to start from."""
+        self._reset_view = True
+        try:
+            t, wl, S, info = self.read_dad_xz(path)
+        except Exception as e:
+            messagebox.showerror("Error", "Cannot read %s:\n%s" % (os.path.basename(path), e))
+            return
+        base = os.path.basename(path)[:-len('.dad.xz')]
+        k, name = 2, base
+        while name in self.spectra:
+            name, k = '%s (%d)' % (base, k), k + 1
+        base = name
+        self.spectra[base] = {'t': t, 'wl': wl, 'S': S, 'info': info}
+        self.var_sp_set = tk.StringVar(value=base)
+        self._sp_initial_values(280.0)
+        self.open_spectra()
+        self._sp_extract()
+
     def _chemstation_peaks(self, folder, channel):
         """ChemStation peaks for the channel (e.g. 'dad1A.ch') in the .D folder, or []."""
         letter = os.path.splitext(channel)[0][-1].upper()
@@ -970,6 +1244,10 @@ class HPLCManager:
             else:
                 for c in channels:
                     self._load_ch(os.path.join(path, c), '%s %s' % (base, os.path.splitext(c)[0]), path, c)
+        elif path.lower().endswith('.zip'):
+            self._open_archive(path)
+        elif path.lower().endswith('.dad.xz'):
+            self._load_dad_xz(path)
         elif path.lower().endswith('.ch'):
             d = os.path.dirname(path)
             base = os.path.splitext(os.path.basename(d))[0] if d.lower().endswith('.d') else ''
@@ -979,6 +1257,19 @@ class HPLCManager:
             self._load_csv(path)
         else:
             messagebox.showwarning("Open", "Unsupported format: " + os.path.basename(path))
+
+    def _open_archive(self, path):
+        """A compressed .D folder (zip made by File > Compress .D folder, or by hand): unpacked into a temporary folder,
+        deleted when the program closes, and opened like the .D folder itself."""
+        tmp = tempfile.mkdtemp(prefix='hplc_open_')
+        try:
+            folder = self.restore_d_folder(path, tmp)
+        except Exception as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            messagebox.showerror("Open", "Cannot open %s:\n%s" % (os.path.basename(path), e))
+            return
+        self._temp_dirs.append(tmp)
+        self.process_file(folder)
 
     def _load_ch(self, path, name, folder, channel):
         try:
@@ -1008,9 +1299,106 @@ class HPLCManager:
             self.process_file(d)
             self.refresh_view()
 
+    @staticmethod
+    def _mb(n):
+        return "%.1f MB" % (n / 1e6)
+
+    def _busy_window(self, title):
+        """Small window with one line of text while a long job runs; returns (window, progress callback)."""
+        w = tk.Toplevel(self.root)
+        w.title(title)
+        w.transient(self.root)
+        w.resizable(False, False)
+        label = tk.Label(w, text="", width=64, anchor='w', padx=14, pady=14)
+        label.pack()
+
+        def progress(text, done=0, total=1):
+            label.config(text="%s  (%d/%d)" % (text[-52:], min(done + 1, total), total))
+            w.update_idletasks()
+        progress("Starting")
+        return w, progress
+
+    def compress_folder_dialog(self):
+        """File > Compress .D folder...: one archive that restores the folder exactly (see `compress_d_folder`)."""
+        folder = filedialog.askdirectory(title="Select the ChemStation .D folder to compress",
+                                         initialdir=getattr(self, 'current_dir', None) or None)
+        if not folder:
+            return
+        folder = os.path.normpath(folder)
+        if not os.path.basename(folder).lower().endswith('.d'):
+            messagebox.showwarning("Compress", "The folder name does not end in .D: not a ChemStation data folder.")
+            return
+        zip_path = filedialog.asksaveasfilename(
+            title="Save the compressed folder as", defaultextension=".zip", filetypes=[("Zip archive", "*.zip")],
+            initialdir=os.path.dirname(folder), initialfile=os.path.basename(folder) + ".zip")
+        if not zip_path:
+            return
+        win, progress = self._busy_window("Compressing " + os.path.basename(folder))
+        try:
+            report = self.compress_d_folder(folder, zip_path, progress)
+        except Exception as e:
+            win.destroy()
+            messagebox.showerror("Compress", "The folder could not be compressed:\n%s" % e)
+            return
+        win.destroy()
+        text = ("Archive: %s\n%d files, %s -> %s (%.0f%% of the original).\n" % (
+            zip_path, report['files'], self._mb(report['raw']), self._mb(report['packed']),
+            100.0 * report['packed'] / max(report['raw'], 1)))
+        if report['uv_plain']:
+            text += "Spectra file(s) stored without the compact form: %s.\n" % ", ".join(
+                os.path.basename(p) for p in report['uv_plain'])
+        if not report['verified']:
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
+            messagebox.showerror("Compress", text + "\nThe restored folder was NOT identical to the original "
+                                 "(%s). The archive was removed and the original folder was not touched." %
+                                 ", ".join(report['differences'][:5]))
+            return
+        text += ("\nChecked: the folder restored from the archive is identical to the original, file by file and "
+                 "byte by byte.\n\nDelete the original folder now?\n%s\n(%s; it cannot be undone, the folder can "
+                 "be restored from the archive with File > Restore .D folder...)" % (
+                     folder, self._mb(report['raw'])))
+        if messagebox.askyesno("Compress", text, default='no'):
+            try:
+                shutil.rmtree(folder)
+            except OSError as e:
+                messagebox.showerror("Compress", "The original folder could not be deleted:\n%s" % e)
+
+    def restore_folder_dialog(self):
+        """File > Restore .D folder...: unpacks an archive made by Compress .D folder, ready for ChemStation."""
+        zip_path = filedialog.askopenfilename(title="Select the compressed .D folder",
+                                              filetypes=[("Zip archive", "*.zip"), ("All Files", "*.*")])
+        if not zip_path:
+            return
+        dest = filedialog.askdirectory(title="Restore into the folder", initialdir=os.path.dirname(zip_path))
+        if not dest:
+            return
+        win, progress = self._busy_window("Restoring " + os.path.basename(zip_path))
+        try:
+            target = self.restore_d_folder(zip_path, os.path.normpath(dest), progress)
+        except FileExistsError as e:
+            win.destroy()
+            messagebox.showwarning("Restore", "The folder already exists and is not overwritten:\n%s" % e)
+            return
+        except Exception as e:
+            win.destroy()
+            messagebox.showerror("Restore", "The folder could not be restored:\n%s" % e)
+            return
+        win.destroy()
+        messagebox.showinfo("Restore", "Restored:\n%s" % target)
+
+    def load_archive_dialog(self):
+        p = filedialog.askopenfilename(title="Open a compressed .D folder",
+                                       filetypes=[("Zip archive", "*.zip"), ("All Files", "*.*")])
+        if p:
+            self.process_file(p)
+            self.refresh_view()
+
     def load_file_dialog(self):
         for p in filedialog.askopenfilenames(title="Open signal",
-                                             filetypes=[("Signals", "*.ch *.csv *.txt"), ("All Files", "*.*")]):
+                                             filetypes=[("Signals", "*.ch *.csv *.txt *.dad.xz *.zip"), ("All Files", "*.*")]):
             self.process_file(p)
         self.refresh_view()
 
@@ -1042,6 +1430,7 @@ class HPLCManager:
 
     def _redraw(self):
         self._cursor_artists = []
+        self._pk_hl = []            # the axes are cleared below, so the highlighted peaks are drawn again at the end
         # ax.clear() puts the axes back in automatic mode and loses the user's zoom at every
         # Hide/Show, Update trace, peaks, etc. If the axis is not automatic (zoom, pan or set_xlim)
         # its limits are kept; with new data (self._reset_view) we start again from the whole range.
@@ -1068,6 +1457,17 @@ class HPLCManager:
                     self.ax.fill_between(x, base, df['mAU'][m], color=col, alpha=0.3, lw=0)
                 self.ax.annotate('%.2f' % p['rt'], (p['rt'], p['y_apex']), xytext=(0, 4),
                                  textcoords='offset points', ha='center', fontsize=8, color=col)
+            # the sum of the components of each deconvolved group, over the group's baseline: how well they
+            # reproduce the trace is read from the gap between this line and the trace
+            groups = {}
+            for p in c['peaks']:
+                if 'fit' in p:
+                    groups.setdefault((p['start'], p['end'], p['y_start'], p['y_end']), []).append(p)
+            for k, ((t0, t1, y0, y1), comps) in enumerate(groups.items()):
+                m = (df.index >= t0) & (df.index <= t1)
+                x = df.index[m]
+                total = np.interp(x, [t0, t1], [y0, y1]) + sum(self.peak_component(x, q['fit']) for q in comps)
+                self.ax.plot(x, total, color='tab:red', lw=1.1, label='Sum of components' if k == 0 else '_nolegend_')
             if self.var_cs_peaks.get():
                 for p in c['cs_peaks']:
                     y = np.interp(p['rt'], df.index, df['mAU'])
@@ -1097,7 +1497,35 @@ class HPLCManager:
             self.ax.set_xlim(xl)
         if keep_y:
             self.ax.set_ylim(yl)
+        self._pk_highlight(draw=False)
         self.canvas.draw()
+
+    def _pk_highlight(self, event=None, draw=True):
+        """Fills in a strong colour the area of the peaks selected in the peak table (what was integrated: the
+        peak down to its baseline, or the deconvolution component above the group's baseline), without touching
+        the zoom. The fills carry gid 'pkhl' and stay out of saved figures (`_clean_copy`)."""
+        for a in getattr(self, '_pk_hl', []):
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._pk_hl = []
+        c = self.chromatograms.get(getattr(self, '_pk_trace', None))
+        if c is not None and not c['hidden']:
+            df = c['df']
+            peaks = c['peaks']
+            for i in self.tab_peaks.selection():
+                if not i.isdigit() or int(i) > len(peaks):
+                    continue
+                p = peaks[int(i) - 1]
+                m = (df.index >= p['start']) & (df.index <= p['end'])
+                x = df.index[m]
+                base = np.interp(x, [p['start'], p['end']], [p['y_start'], p['y_end']])
+                top = base + self.peak_component(x, p['fit']) if 'fit' in p else df['mAU'][m].values
+                self._pk_hl.append(self.ax.fill_between(x, base, top, facecolor='gold', edgecolor='darkorange',
+                                                        alpha=0.85, lw=1.0, zorder=3, gid='pkhl'))
+        if draw:
+            self.canvas.draw_idle()
 
     def _trim_margins(self, event=None):
         """Reset the margins + tight_layout: with enlarged fonts the Y axis title
@@ -1306,27 +1734,44 @@ class HPLCManager:
                                         ("From (min):", self.var_tmin), ("To (min):", self.var_tmax))):
             tk.Label(f, text=txt).grid(row=r + 1, column=0, sticky='w')
             tk.Entry(f, textvariable=var, width=8).grid(row=r + 1, column=1, padx=4)
+        if not hasattr(self, 'var_pk_autodc'):
+            self.var_pk_autodc = tk.BooleanVar(value=False)        # kept when the panel is reopened
+        tk.Checkbutton(f, text="Deconvolve overlapping peaks", variable=self.var_pk_autodc, justify='left',
+                       wraplength=130).grid(row=1, column=2, rowspan=3, sticky='w', padx=(8, 0))
         tk.Button(f, text="Detect & integrate", command=self._pk_apply).grid(row=4, column=0, columnspan=2, pady=3)
         tk.Button(f, text="Clear peaks", command=self._pk_clear).grid(row=4, column=2)
-        cols = ('n', 'rt', 'h', 'area', 'pct', 'conc', 'ident')
+        cols = ('n', 'rt', 'h', 'area', 'pct', 'conc', 'match', 'ident')
         self.tab_peaks = ttk.Treeview(f, columns=cols, show='headings', height=12)
-        # widths add up to the panel's (about 360 px): the Library cell shows the start of the best match,
-        # the label under the buttons gives the three best in full for the selected peak
-        for c, t, w in (('n', '#', 26), ('rt', 'RT', 48), ('h', 'Height', 44),
-                        ('area', 'Area (mAU*s)', 74), ('pct', 'Area %', 44), ('conc', 'c (\u00b5M)', 44),
-                        ('ident', 'Library', 80)):
+        # the numeric columns are as wide as their header or values need; the Library column takes what is left of
+        # the panel, so widening the right panel (drag the divider next to the plot) shows the whole name of the
+        # best match; the label under the buttons gives the three best in full for the selected peak
+        for c, t, w in (('n', '#', 26), ('rt', 'RT', 46), ('h', 'Height', 50),
+                        ('area', 'Area (mAU*s)', 80), ('pct', 'Area %', 46), ('conc', 'c (\u00b5M)', 42),
+                        ('match', 'Match %', 54), ('ident', 'Library', 120)):
             self.tab_peaks.heading(c, text=t)
-            self.tab_peaks.column(c, width=w, minwidth=20, stretch=False, anchor='w' if c == 'ident' else 'e')
-        self.tab_peaks.grid(row=5, column=0, columnspan=3, sticky='ew', pady=3)
+            self.tab_peaks.column(c, width=w, minwidth=w if c != 'ident' else 60, stretch=(c == 'ident'),
+                                  anchor='w' if c == 'ident' else 'e')
+        f.columnconfigure(2, weight=1)      # the table follows the width of the panel
+        self.tab_peaks.grid(row=6, column=0, columnspan=3, sticky='ew', pady=3)
         fb = tk.Frame(f)
-        fb.grid(row=6, column=0, columnspan=3, sticky='w')
+        fb.grid(row=7, column=0, columnspan=3, sticky='w')
         tk.Button(fb, text="Copy table", command=self._pk_copy).pack(side=tk.LEFT)
         tk.Button(fb, text="Export CSV", command=self.export_peaks).pack(side=tk.LEFT, padx=4)
         tk.Button(fb, text="Identify peaks", command=self._pk_identify).pack(side=tk.LEFT)
+        # the library is the one of the spectra window (same state, `_lib_init`): choosing it here or there
+        # changes both, and the label under the button always shows the folder in use
+        self._lib_init()
+        fl = tk.Frame(f)
+        fl.grid(row=5, column=0, columnspan=3, sticky='w', pady=(2, 0))
+        self._pk_lib_info = tk.Label(fl, text="", justify='left', anchor='w', wraplength=300)
+        self._pk_lib_info.pack(side=tk.LEFT)
+        tk.Button(fl, text="Select...", command=self._choose_library).pack(side=tk.LEFT, padx=6)
+        self._lib_show_info()
         tk.Label(f, text="Baseline: straight line between the peak bases.\n* = component of a deconvolution."
                          "\nRed triangles: ChemStation peaks.\nDouble click: library candidates of the peak.",
                  justify='left', fg='grey30').grid(row=10, column=0, columnspan=3, sticky='w')
         self.tab_peaks.bind('<<TreeviewSelect>>', self._pk_show_quant)
+        self.tab_peaks.bind('<<TreeviewSelect>>', self._pk_highlight, add='+')
         self.tab_peaks.bind('<Double-1>', self._pk_open_matches)
         self._build_deconvolution_panel(f)
         self._build_quant_panel(f)
@@ -1600,6 +2045,28 @@ class HPLCManager:
             return
         df = self.chromatograms[n]['df']
         t, y = df.index.to_numpy(), df['mAU'].to_numpy()
+        peaks = self.integrate_peaks(t, y, prom, tmin, tmax)
+        notes = []
+        if getattr(self, 'var_pk_autodc', None) is not None and self.var_pk_autodc.get():
+            peaks, notes = self.deconvolve_groups(t, y, peaks)
+        tot = sum(p['area'] for p in peaks) or 1.0
+        for k, p in enumerate(peaks, 1):
+            p['n'] = k
+            p['pct'] = 100.0 * p['area'] / tot
+        self.chromatograms[n]['peaks'] = peaks
+        self._pk_fill(n)
+        self._redraw()
+        if getattr(self, 'var_pk_autodc', None) is not None and self.var_pk_autodc.get():
+            self.lbl_deconv.config(text="\n".join(self.auto_deconv_report(notes)), fg='black')
+
+    DECONV_AUTO_VALLEY = 0.10      # valley above the baseline, as a fraction of the smaller peak: one group
+    DECONV_AUTO_MIN_R2 = 0.99      # a group whose fit is worse keeps the valley-to-valley integration
+    DECONV_AUTO_GAIN = 0.5         # one component more than peaks detected (a hidden shoulder) is taken if the residual
+    DECONV_AUTO_MIN_SHARE = 0.05   # rms falls to this fraction or less, and every component has this share of the area
+
+    @staticmethod
+    def integrate_peaks(t, y, prom, tmin=None, tmax=None):
+        """Peaks of a trace as `_pk_apply` lists them (no 'n' / 'pct' yet), integrated valley to valley."""
         idx, _ = find_peaks(y, prominence=prom)
         # peak bases = local minima nearest to the apex (on a slightly smoothed
         # copy, so as not to stop on noise). scipy's 'left_bases' can reach
@@ -1629,13 +2096,112 @@ class HPLCManager:
             peaks.append({'rt': float(rt), 'height': float(y[i] - base[i - l]), 'area': area,
                            'start': float(tt[0]), 'end': float(tt[-1]), 'y_start': float(yy[0]),
                            'y_end': float(yy[-1]), 'y_apex': float(y[i])})
-        tot = sum(p['area'] for p in peaks) or 1.0
-        for k, p in enumerate(peaks, 1):
-            p['n'] = k
-            p['pct'] = 100.0 * p['area'] / tot
-        self.chromatograms[n]['peaks'] = peaks
-        self._pk_fill(n)
-        self._redraw()
+        return peaks
+
+    @staticmethod
+    def unresolved_groups(t, y, peaks, valley_fraction=0.10):
+        """Groups of neighbouring peaks (lists of the peak dicts, by retention time) that are not resolved:
+        the lowest point between two apexes stays above the baseline line (start of the first peak to end of
+        the second) by at least `valley_fraction` of the smaller peak's height above that line. Peaks that
+        already carry a deconvolution fit are left alone."""
+        t, y = np.asarray(t, dtype=float), np.asarray(y, dtype=float)
+        order = sorted(peaks, key=lambda p: p['rt'])
+        dt = float(np.median(np.diff(t)))
+        groups, cur = [], []
+        for pa, pb in zip(order, order[1:]):
+            link = False
+            if 'fit' not in pa and 'fit' not in pb and pb['start'] - pa['end'] <= 3 * dt \
+                    and pb['end'] > pa['start']:
+                m = (t >= pa['rt']) & (t <= pb['rt'])
+                if m.sum() >= 3:
+                    k = int(np.argmin(y[m]))
+                    tv, yv = float(t[m][k]), float(y[m][k])
+                    x0, x1, y0, y1 = pa['start'], pb['end'], pa['y_start'], pb['y_end']
+
+                    def base(x):
+                        return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+                    small = min(pa['y_apex'] - base(pa['rt']), pb['y_apex'] - base(pb['rt']))
+                    link = small > 0 and yv - base(tv) >= valley_fraction * small
+            if link:
+                if not cur:
+                    cur = [pa]
+                cur.append(pb)
+            elif cur:
+                groups.append(cur)
+                cur = []
+        if cur:
+            groups.append(cur)
+        return groups
+
+    @classmethod
+    def deconvolve_groups(cls, t, y, peaks, shape='emg', valley_fraction=None, min_r2=None):
+        """Deconvolve every unresolved group of `peaks` (`unresolved_groups`) on its own: the interval is the
+        group's extent plus half of it on each side (not into the neighbouring peaks), then `deconvolve` with one
+        component per peak detected (more would invent peaks in noise or in a gradient hump).
+        A group whose fit has R² below `min_r2` (or cannot be fitted) keeps its valley-to-valley peaks.
+        Returns (peaks, notes): the list with the accepted groups replaced by their components, and one
+        {'t0', 't1', 'peaks': n detected, 'n': n components, 'r2', 'accepted', 'reason'} per group."""
+        valley_fraction = cls.DECONV_AUTO_VALLEY if valley_fraction is None else valley_fraction
+        min_r2 = cls.DECONV_AUTO_MIN_R2 if min_r2 is None else min_r2
+        t = np.asarray(t, dtype=float)
+        order = sorted(peaks, key=lambda p: p['rt'])
+        notes, replaced = [], {}
+        for g in cls.unresolved_groups(t, y, order, valley_fraction):
+            first, last = g[0], g[-1]
+            margin = 0.5 * (last['end'] - first['start'])
+            t0, t1 = first['start'] - margin, last['end'] + margin
+            before = [p['end'] for p in order if p['rt'] < first['rt'] and p not in g]
+            after = [p['start'] for p in order if p['rt'] > last['rt'] and p not in g]
+            t0 = max([t0, float(t[0])] + before[-1:])
+            t1 = min([t1, float(t[-1])] + after[:1])
+            note = {'t0': t0, 't1': t1, 'peaks': len(g), 'n': 0, 'r2': None, 'accepted': False, 'reason': ''}
+            try:
+                r = cls.deconvolve(t, y, t0, t1, min(len(g), 12), shape)    # one component per peak detected
+            except ValueError as e:
+                note['reason'] = str(e)
+            else:
+                # a hidden peak (shoulder) has no maximum of its own, so the detection misses it: one more
+                # component is accepted if it clearly improves the fit and none of them is negligible
+                if len(g) < 12:
+                    try:
+                        r1 = cls.deconvolve(t, y, t0, t1, len(g) + 1, shape)
+                    except ValueError:
+                        r1 = None
+                    if r1 is not None and r1['rms'] <= cls.DECONV_AUTO_GAIN * r['rms']:
+                        total = sum(q['area'] for q in r1['peaks']) or 1.0
+                        if min(q['area'] for q in r1['peaks']) >= cls.DECONV_AUTO_MIN_SHARE * total:
+                            note['rms_before'] = r['rms']
+                            r = r1
+                note.update(n=len(r['peaks']), r2=r['r2'], rms=r['rms'])
+                if r['r2'] >= min_r2:
+                    note['accepted'] = True
+                    for p in g:
+                        replaced[id(p)] = r['peaks'] if p is first else []
+                else:
+                    note['reason'] = "R² %.4f below %.2f" % (r['r2'], min_r2)
+            notes.append(note)
+        out = []
+        for p in order:
+            out.extend(replaced.get(id(p), [p]))
+        return out, notes
+
+    @staticmethod
+    def auto_deconv_report(notes):
+        """Text under the deconvolution fields for the result of `deconvolve_groups`."""
+        if not notes:
+            return ["Overlapping peaks: none found."]
+        lines = []
+        for k, n in enumerate(notes, 1):
+            if n['accepted']:
+                lines.append("Group %d (%.2f-%.2f min): %d peaks deconvolved into %d components, R² %.4f." % (
+                    k, n['t0'], n['t1'], n['peaks'], n['n'], n['r2']))
+                if n['n'] > n['peaks']:
+                    lines.append("  A hidden peak was added: the residual fell from %.3g to %.3g mAU (rms)." % (
+                        n['rms_before'], n['rms']))
+            else:
+                lines.append("Group %d (%.2f-%.2f min): %d peaks, not deconvolved (%s); valley-to-valley "
+                             "integration kept." % (k, n['t0'], n['t1'], n['peaks'], n['reason']))
+        return lines
 
     def _pk_fill(self, n):
         info = self.chromatograms[n]['info']
@@ -1652,7 +2218,13 @@ class HPLCManager:
         for p in self.chromatograms[n]['peaks']:
             self.tab_peaks.insert('', tk.END, iid=str(p['n']), values=(
                 '%d*' % p['n'] if 'fit' in p else p['n'], '%.3f' % p['rt'], '%.2f' % p['height'], '%.2f' % p['area'], '%.2f' % p['pct'],
-                '%.4g' % p['quant']['conc_uM'] if 'quant' in p else '', self._ident_cell(p)))
+                '%.4g' % p['quant']['conc_uM'] if 'quant' in p else '', self._match_cell(p), self._ident_cell(p)))
+
+    @classmethod
+    def _match_cell(cls, p):
+        """Match % column of the peak table: match of the assigned standard, empty if none."""
+        m = cls.lib_assigned(p) if 'library' in p else None
+        return '' if m is None else '%.1f' % m['match']
 
     @classmethod
     def _ident_cell(cls, p):
@@ -1670,7 +2242,7 @@ class HPLCManager:
             self._redraw()
 
     def _pk_copy(self):
-        rows = ['#\tRT (min)\tHeight\tArea (mAU*s)\tArea %\tc (\u00b5M)\tLibrary']
+        rows = ['#\tRT (min)\tHeight\tArea (mAU*s)\tArea %\tc (\u00b5M)\tMatch %\tLibrary']
         rows += ['\t'.join(str(v) for v in self.tab_peaks.item(i, 'values'))
                   for i in self.tab_peaks.get_children()]
         self.root.clipboard_clear()
@@ -2444,6 +3016,7 @@ class HPLCManager:
     # ------------------------------------------------------------------ spectral library
     APP_CONFIG = os.path.join(os.path.expanduser('~'), '.hplcmanager.json')   # remembers the library folder
     LIB_MIN_POINTS = 20         # fewer common wavelengths than this: the standard is not compared
+    LIB_BAND_FRACTION = 0.05    # only points above this fraction of the range count in the match (see _signal_band)
 
     @classmethod
     def _app_config(cls):
@@ -2552,6 +3125,15 @@ class HPLCManager:
         return dict(sorted(counts.items()))
 
     @classmethod
+    def _signal_band(cls, a, b):
+        """Boolean mask of the points where `a` or `b` is above LIB_BAND_FRACTION of its own range (each
+        measured from its own minimum). Falls back to every point if fewer than LIB_MIN_POINTS remain."""
+        def rel(v):
+            return (v - v.min()) / (v.max() - v.min())
+        mask = (rel(a) >= cls.LIB_BAND_FRACTION) | (rel(b) >= cls.LIB_BAND_FRACTION)
+        return mask if mask.sum() >= cls.LIB_MIN_POINTS else np.ones(len(a), bool)
+
+    @classmethod
     def match_spectrum(cls, wl, y, standards, max_shift=5.0, step=1.0):
         """Compare a spectrum with every standard over the wavelengths they share.
 
@@ -2560,7 +3142,11 @@ class HPLCManager:
         the scale (concentration), not to a sloping baseline. The standard may be moved by up to
         +/- max_shift nm in `step` nm steps (the band position depends on the solvent: an HPLC eluent is
         not the standard's solvent); the best shift is reported. Returns dicts {name, match, shift, n,
-        scale, offset} from the best, without the standards that share fewer than LIB_MIN_POINTS points."""
+        scale, offset} from the best, without the standards that share fewer than LIB_MIN_POINTS points.
+
+        r is computed only where the spectrum or the standard rises above LIB_BAND_FRACTION of its own
+        range (`_signal_band`): over a wide common range the flat, near-zero stretches outside the bands
+        agree for any two spectra and push r^2 towards 100 (all carotenoids looked alike over 200-900 nm)."""
         wl, y = np.asarray(wl, dtype=float), np.asarray(y, dtype=float)
         shifts = np.arange(-abs(max_shift), abs(max_shift) + step / 2, step) if max_shift else np.array([0.0])
         out = []
@@ -2571,15 +3157,19 @@ class HPLCManager:
                 ok = np.isfinite(ys)
                 if ok.sum() < cls.LIB_MIN_POINTS or np.std(ys[ok]) == 0 or np.std(y[ok]) == 0:
                     continue
-                r = float(np.corrcoef(y[ok], ys[ok])[0, 1])
+                use = cls._signal_band(y[ok], ys[ok])
+                yu, su = y[ok][use], ys[ok][use]
+                if np.std(su) == 0 or np.std(yu) == 0:
+                    continue
+                r = float(np.corrcoef(yu, su)[0, 1])
                 if best is None or r > best[0] or (r == best[0] and abs(sh) < abs(best[1])):
-                    best = (r, float(sh), ok, ys)
+                    best = (r, float(sh), ok, ys, int(use.sum()))
             if best is None:
                 continue
-            r, sh, ok, ys = best
+            r, sh, ok, ys, n_used = best
             scale, offset = np.polyfit(ys[ok], y[ok], 1)       # standard drawn over the spectrum
             out.append({'name': s['name'], 'class': s.get('class', ''),
-                        'match': 100.0 * max(r, 0.0) ** 2, 'shift': sh, 'n': int(ok.sum()),
+                        'match': 100.0 * max(r, 0.0) ** 2, 'shift': sh, 'n': n_used,
                         'scale': float(scale), 'offset': float(offset), 'r': r})
         out.sort(key=lambda m: -m['match'])
         return out
@@ -2625,17 +3215,22 @@ class HPLCManager:
             self._set_library(folder, quiet=True)
 
     def _lib_show_info(self, extra=''):
-        info = getattr(self, '_lib_info', None)
-        if info is None or not info.winfo_exists():
-            return
+        """Library description in the spectra window's box (`_lib_info`, one line per class) and under the
+        Peaks panel's button (`_pk_lib_info`, one line); either may not exist."""
         if getattr(self, '_library_folder', None) is None:
-            text = "No library: choose the folder of the standards."
+            long_text = "No library: choose the folder of the standards."
+            short_text = "Current library: none"
         else:
-            text = "%d standards in %s" % (len(self._library), os.path.basename(self._library_folder))
+            name = os.path.basename(self._library_folder)
+            long_text = "%d standards in %s" % (len(self._library), name)
             classes = self.library_classes(self._library)
+            short_text = "Current library: %s (%d standards)" % (name, len(self._library))
             if any(classes):
-                text += "".join("\n  %s: %d" % (c or "(main folder)", n) for c, n in classes.items())
-        info.config(text=text + extra)
+                long_text += "".join("\n  %s: %d" % (c or "(main folder)", n) for c, n in classes.items())
+        for attr, text in (('_lib_info', long_text), ('_pk_lib_info', short_text)):
+            label = getattr(self, attr, None)
+            if label is not None and label.winfo_exists():
+                label.config(text=text + (extra if attr == '_lib_info' else ''))
 
     def _set_library(self, folder, quiet=False):
         try:
@@ -3618,8 +4213,8 @@ class HPLCManager:
         """What belongs only to the live view and must not reach a file or the editor: the markers of the picked
         spectra (PlotStyleKit calls this on its own copy of the figure)."""
         for ax in fig.axes:
-            for a in list(ax.lines) + list(ax.texts):
-                if a.get_gid() == 'marker':
+            for a in list(ax.lines) + list(ax.texts) + list(ax.collections):
+                if a.get_gid() in ('marker', 'pkhl'):
                     a.remove()
 
     def _plain_copy(self):
@@ -3845,6 +4440,8 @@ class HPLCManager:
         if self._dirty and not messagebox.askyesno(
                 "Exit", "There are derived traces that were not exported. Quit?"):
             return
+        for d in self._temp_dirs:
+            shutil.rmtree(d, ignore_errors=True)
         self.root.destroy()
 
 
