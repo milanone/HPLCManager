@@ -96,7 +96,10 @@ eluent gives). With *Compare with the
 library* ticked, every visible picked spectrum is compared with every standard over the wavelengths they share (at
 least 20 points; the *Spectrum range* limits them, e.g. 350-600 nm for carotenoids, so that the UV bands of other
 compounds stay out): match = 100 x r² (%), r being the correlation coefficient, so 100% is the same shape whatever
-the concentration and a constant offset. The standard can move by up to *Max shift* nm (default 5), since the band
+the concentration and a constant offset. Only the points where the spectrum or the standard rises above 5% of its own
+range count in r: the flat stretches outside the bands agree for any two spectra and would push every match towards
+100%. Compounds with the same chromophore (beta-carotene and zeaxanthin) still score almost 100%, so the position of
+the maxima is worth checking too. The standard can move by up to *Max shift* nm (default 5), since the band
 position depends on the solvent and the standards are seldom in the eluent. The assigned standard is drawn dashed
 over each spectrum, scaled. The comparison follows every change of the spectra (range, smoothing, despike).
 
